@@ -4050,12 +4050,16 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
 )
+from PyQt6.QtCore import QObject as _QObject, QEvent as _QEvent, QPoint as _QPoint  # noqa: E402
 import zipfile as _zipfile  # noqa: E402
 from xml.sax.saxutils import escape as _xml_escape  # noqa: E402
 
 # Optical modes used by the Nd and Nk fits, with the angle each one measures.
 _ND_NK_MODES: tuple[tuple[str, float], ...] = (("R0", 0.0), ("R60", 60.0))
+# Every mode the Post Process window can work on (T = transmission, own steps).
+_ALL_MODES: tuple[str, ...] = ("R0", "R60", "T")
 _ND_NK_SLOTS: tuple[str, ...] = CAPTURE_LABELS
 
 _ND_NK_STYLE = """
@@ -4647,6 +4651,107 @@ _NK_GRAPH_TAB = "n₁ and k₁ vs Wavelength"
 _ABS_GRAPH_SHEET = "Abs Reflectance vs Wavelength"
 _NK_GRAPH_SHEET = "n1 and k1 vs Wavelength"
 _NK_PLOT_COLORS = {"n1": (100, 181, 246), "k1": (255, 138, 101)}  # blue, deep orange
+_T_GRAPH_TAB = "Transmittance vs Wavelength"
+_T_GRAPH_SHEET = "Transmittance vs Wavelength"
+_T_PLOT_COLOR = (129, 199, 132)  # green in the app (the Excel chart uses black)
+
+
+# ---------------------------------------------------------------------------
+# Info icons: explanations live behind a small (i), shown on hover or click,
+# instead of grey text under every step.
+# ---------------------------------------------------------------------------
+_INFO_ICON_STYLE = """
+QToolButton#infoIcon {
+    color: #9aa3b2; background-color: #12141a; border: 1px solid #5c6370;
+    border-radius: 8px; font-family: Georgia, serif; font-style: italic;
+    font-weight: bold; font-size: 11px; padding: 0px;
+}
+QToolButton#infoIcon:hover, QToolButton#infoIcon:checked {
+    color: #e8eaed; border-color: #4fc3f7;
+}
+"""
+_INFO_POPUP_STYLE = (
+    "QLabel { background-color: #1e2229; color: #e8eaed; border: 1px solid #4fc3f7; "
+    "border-radius: 6px; padding: 8px 10px; }"
+)
+
+
+class _InfoIcon(QToolButton):
+    """A small (i): its text shows as a tooltip on hover, and in a pop-up
+    (closed by clicking anywhere else) when clicked."""
+
+    def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("infoIcon")
+        self.setText("i")
+        self.setFixedSize(16, 16)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(_INFO_ICON_STYLE)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.info_text = text
+        # Rich text so long tooltips wrap instead of running off the screen.
+        self.setToolTip("<p>" + _xml_escape(text).replace("\n", "<br>") + "</p>")
+        self._popup: Optional[QLabel] = None
+        self.clicked.connect(self.show_popup)
+
+    def set_text(self, text: str) -> None:
+        self.info_text = text
+        self.setToolTip("<p>" + _xml_escape(text).replace("\n", "<br>") + "</p>")
+
+    def show_popup(self) -> None:
+        popup = QLabel(self.info_text, self, Qt.WindowType.Popup)
+        popup.setStyleSheet(_INFO_POPUP_STYLE)
+        popup.setWordWrap(True)
+        popup.setFixedWidth(380)
+        popup.adjustSize()
+        where = self.mapToGlobal(_QPoint(0, self.height() + 4))
+        screen = self.screen().availableGeometry() if self.screen() else None
+        if screen is not None:  # keep it on the screen
+            where.setX(max(screen.left(), min(where.x(), screen.right() - popup.width())))
+            if where.y() + popup.height() > screen.bottom():
+                where.setY(self.mapToGlobal(_QPoint(0, 0)).y() - popup.height() - 4)
+        popup.move(where)
+        popup.show()
+        self._popup = popup
+
+
+class _CornerPlacer(_QObject):
+    """Keeps a group box's (i) in the top-right corner, on the title line."""
+
+    def __init__(self, group: QWidget, icon: QWidget) -> None:
+        super().__init__(group)
+        self._group, self._icon = group, icon
+        group.installEventFilter(self)
+        self.place()
+
+    def place(self) -> None:
+        self._icon.move(self._group.width() - self._icon.width() - 10, 1)
+        self._icon.raise_()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt naming)
+        if obj is self._group and event.type() in (_QEvent.Type.Resize, _QEvent.Type.Show):
+            self.place()
+        return False
+
+
+def _add_group_info(group: QGroupBox, text: str) -> _InfoIcon:
+    """Put an (i) with this explanation on the group box's title line."""
+    icon = _InfoIcon(text, group)
+    group._info_placer = _CornerPlacer(group, icon)
+    group.info_icon = icon
+    return icon
+
+
+def _title_with_info(title: QLabel, text: str) -> QHBoxLayout:
+    """A title label followed by an (i)."""
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    row.addWidget(title)
+    icon = _InfoIcon(text)
+    row.addWidget(icon)
+    row.addStretch(1)
+    title.info_icon = icon
+    return row
 
 
 def _show_maximized(window: QWidget) -> None:
@@ -4710,6 +4815,8 @@ class NdNkWindow(QDialog):
         # Step 11: the stored n1, k1 plotted (cleared whenever the stored result changes).
         self.nk_plotted = False
         self._nk_plot_curves: list[object] = []
+        # T step 5: the interpolated transmittance plotted.
+        self.t_plotted = False
         # The measurement arrays the results were calculated from.
         self._results_inputs: Optional[tuple[Optional[np.ndarray], ...]] = None
         # The measurement arrays currently shown in the table.
@@ -4767,6 +4874,7 @@ class NdNkWindow(QDialog):
             self._build_nd_fit_group,
             self._build_nk_fit_group,
             self._build_nk_plot_group,
+            self._build_t_plot_group,  # T only (shown as step 5)
         ):
             group = build()
             # Never shorter than its text needs (the sidebar scrolls instead of
@@ -4842,7 +4950,7 @@ class NdNkWindow(QDialog):
         # key, button text, note under it
         ("absolute", "Absolute reflectance", "R₀, R₆₀ or both · steps 1–8"),
         ("nk", "n₁ and k₁", "needs R₀ and R₆₀ · steps 1–11"),
-        ("t", "T (transmission)", "placeholder, not set up yet"),
+        ("t", "T (transmission)", "needs T · steps 1–5"),
     )
 
     def _build_measurements_group(self) -> QGroupBox:
@@ -4858,22 +4966,16 @@ class NdNkWindow(QDialog):
             button.setCheckable(True)
             button.setMinimumHeight(38)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            if key == "t":
-                button.setEnabled(False)  # placeholder: nothing behind it yet
-                button.setToolTip("Placeholder for T (transmission): not set up yet.")
-            else:
-                button.clicked.connect(lambda _checked=False, k=key: self._set_calculation(k))
+            button.clicked.connect(lambda _checked=False, k=key: self._set_calculation(k))
             self._calc_group.addButton(button)
             self._calc_buttons[key] = button
+            button.setToolTip(f"{text}: {note}")
             layout.addWidget(button)
-            hint = self._note(note)
-            hint.setContentsMargins(4, 0, 0, 4)
-            layout.addWidget(hint)
         heading = QLabel("Measurements")
         heading.setStyleSheet("font-weight: 600; margin-top: 6px;")
         layout.addWidget(heading)
         self._measurement_labels: dict[str, QLabel] = {}
-        for mode, _angle in _ND_NK_MODES:
+        for mode in _ALL_MODES:  # (only the modes of the chosen calculation are shown)
             label = QLabel("")
             label.setTextFormat(Qt.TextFormat.RichText)
             self._measurement_labels[mode] = label
@@ -4885,12 +4987,17 @@ class NdNkWindow(QDialog):
         self._import_measurements_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._import_measurements_btn.clicked.connect(self._import_measurements)
         layout.addWidget(self._import_measurements_btn)
-        layout.addWidget(
-            self._note(
-                "Captured in the main window, or imported here from a CSV or Excel "
-                "file (same format as Import CSV Data). Capturing or importing new "
-                "R₀ or R₆₀ data clears every calculation below."
-            )
+        _add_group_info(
+            group,
+            "What to calculate:\n"
+            + "\n".join(f"• {text}: {note}" for _k, text, note in self._CALCULATIONS)
+            + "\n\nMeasurements are captured in the main window, or imported here from "
+            "a CSV or Excel file (same format as Import CSV Data). Capturing or "
+            "importing new data for the modes in use (R₀ / R₆₀, or T) clears every "
+            "calculation below.\n\n"
+            "T (transmission) has its own steps: average, transmittance = (Sample − "
+            "Baseline) / (Standard − Baseline), interpolate, plot. Switching between "
+            "reflectance and T clears the results (they come from different traces).",
         )
         return group
 
@@ -4914,8 +5021,27 @@ class NdNkWindow(QDialog):
         layout.addWidget(self._average_footnote)
         return group
 
+    def _build_t_plot_group(self) -> QGroupBox:
+        group = QGroupBox("5 · Plot transmittance")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(8)
+        self._plot_t_btn = QPushButton("Plot Transmittance")
+        self._plot_t_btn.setObjectName("accentBtn")
+        self._plot_t_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._plot_t_btn.clicked.connect(self._on_plot_t_clicked)
+        layout.addWidget(self._plot_t_btn)
+        self._plot_t_footnote = self._footnote()
+        layout.addWidget(self._plot_t_footnote)
+        _add_group_info(
+            group,
+            f"Plots the interpolated transmittance from step 4 against wavelength "
+            f"(the {_T_GRAPH_TAB} tab). The Excel export draws the same graph.",
+        )
+        return group
+
     def _build_relative_group(self) -> QGroupBox:
         group = QGroupBox("3 · Relative reflectance")
+        self._relative_group = group
         layout = QVBoxLayout(group)
         layout.setSpacing(8)
         self._relative_btn = self._step_button(
@@ -4924,13 +5050,12 @@ class NdNkWindow(QDialog):
         layout.addWidget(self._relative_btn)
         self._relative_footnote = self._footnote()
         layout.addWidget(self._relative_footnote)
-        layout.addWidget(
-            self._note("(Sample − Baseline) / (Standard − Baseline) for R₀ and R₆₀.")
-        )
+        _add_group_info(group, "(Sample − Baseline) / (Standard − Baseline) for R₀ and R₆₀.")
         return group
 
     def _build_interp_reflectance_group(self) -> QGroupBox:
         group = QGroupBox("4 · Interpolate reflectance")
+        self._interp_refl_group = group
         layout = QVBoxLayout(group)
         layout.setSpacing(8)
         form, self._refl_start, self._refl_end, self._refl_step = self._grid_form(
@@ -4994,13 +5119,11 @@ class NdNkWindow(QDialog):
         layout.addWidget(self._absolute_btn)
         self._absolute_footnote = self._footnote()
         layout.addWidget(self._absolute_footnote)
-        layout.addWidget(
-            self._note(
+        _add_group_info(
+            group,
                 "Interpolated relative reflectance × bare-Si reflectance at the same "
                 "angle (0°, and 60° s-polarized), calculated from the interpolated "
-                "Si n and k the same way as the lab's Excel sheet (each step rounded "
-                "to 4 decimals), using π rather than the sheet's 3.14."
-            )
+                "Si n and k",
         )
         return group
 
@@ -5015,12 +5138,10 @@ class NdNkWindow(QDialog):
         layout.addWidget(self._plot_btn)
         self._plot_footnote = self._footnote()
         layout.addWidget(self._plot_footnote)
-        layout.addWidget(
-            self._note(
+        _add_group_info(
+            group,
                 "Plots R₀ and R₆₀ absolute reflectance (solid) and the bare-Si R₀ and "
-                "R₆₀ from step 7 (dashed). Click a legend entry to hide or show that "
-                "curve."
-            )
+                "R₆₀ from step 7 (dashed).",
         )
         return group
 
@@ -5035,12 +5156,10 @@ class NdNkWindow(QDialog):
         layout.addWidget(self._nd_fit_btn)
         self._nd_fit_footnote = self._footnote()
         layout.addWidget(self._nd_fit_footnote)
-        layout.addWidget(
-            self._note(
+        _add_group_info(
+            group,
                 "Fits the film's n₁ and d₁ at one wavelength from the absolute R₀ "
-                "and R₆₀ of step 7 (the search of Optical_Nd_V7S.py, with π). Opens "
-                "in its own window."
-            )
+                "and R₆₀ of step 7. Opens in its own window.",
         )
         return group
 
@@ -5055,12 +5174,11 @@ class NdNkWindow(QDialog):
         layout.addWidget(self._nk_fit_btn)
         self._nk_fit_footnote = self._footnote()
         layout.addWidget(self._nk_fit_footnote)
-        layout.addWidget(
-            self._note(
-                "Fits the film's n₁ and k₁ at every interpolated wavelength with d₁ "
-                "fixed (from the Nd fit), using the search of Optical_NK_V7S.py with "
-                "π. Results are added to the table."
-            )
+        _add_group_info(
+            group,
+            "Opens the Nk Fit window: fits the film's n₁ and k₁ with d₁ fixed (from "
+            "the Nd fit) over the wavelength ranges and steps you choose. Results go  "
+            "into the table when you press Finish there.",
         )
         return group
 
@@ -5075,12 +5193,11 @@ class NdNkWindow(QDialog):
         layout.addWidget(self._plot_nk_btn)
         self._plot_nk_footnote = self._footnote()
         layout.addWidget(self._plot_nk_footnote)
-        layout.addWidget(
-            self._note(
+        _add_group_info(
+            group,
                 "Plots the stored n₁ and k₁ from step 10 against wavelength in one "
                 "graph, on the same axis: a dot on each calculated point, the line "
-                "only shows the trend. Click a legend entry to hide or show that curve."
-            )
+                "only shows the trend.",
         )
         return group
 
@@ -5169,7 +5286,46 @@ class NdNkWindow(QDialog):
         graph_layout.addLayout(graph_bar)
         self._results_tabs.addTab(graph_page, _ABS_GRAPH_TAB)
         self._results_tabs.addTab(self._build_nk_graph_page(), _NK_GRAPH_TAB)
+        self._results_tabs.addTab(self._build_t_graph_page(), _T_GRAPH_TAB)
         return self._results_tabs
+
+    def _build_t_graph_page(self) -> QWidget:
+        """T step 5's tab: transmittance vs wavelength."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        self._t_plot_widget = pg.PlotWidget()
+        item = self._t_plot_widget.getPlotItem()
+        for axis in ("left", "bottom"):
+            item.getAxis(axis).enableAutoSIPrefix(False)
+        item.setLabel("bottom", "Wavelength (nm)")
+        item.setLabel("left", "Transmittance")
+        item.getAxis("left").setTicks([[(v / 10, f"{v / 10:.1f}") for v in range(11)], []])
+        item.showGrid(x=True, y=True, alpha=0.25)
+        item.setTitle("Transmittance vs wavelength")
+        self._t_plot_legend = item.addLegend(
+            offset=(-10, 10), brush=pg.mkBrush(26, 29, 35, 230), pen=pg.mkPen(80, 86, 96)
+        )
+        self._t_plot_legend.setZValue(10)
+        layout.addLayout(self._build_view_range_row("t", "Transmittance"))
+        layout.addWidget(self._t_plot_widget, stretch=1)
+        bar = QHBoxLayout()
+        self._save_t_graph_footnote = self._footnote()
+        bar.addWidget(self._save_t_graph_footnote, stretch=1)
+        self._save_t_graph_btn = QPushButton("Save Graph Image")
+        self._save_t_graph_btn.setObjectName("accentBtn")
+        self._save_t_graph_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._save_t_graph_btn.clicked.connect(self._save_t_graph_image)
+        bar.addWidget(self._save_t_graph_btn)
+        self._export_t_graph_tab_btn = QPushButton("Export (Excel or CSV)")
+        self._export_t_graph_tab_btn.setObjectName("accentBtn")
+        self._export_t_graph_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._export_t_graph_tab_btn.setToolTip(self._export_btn.toolTip())
+        self._export_t_graph_tab_btn.clicked.connect(self._export_csv)
+        bar.addWidget(self._export_t_graph_tab_btn)
+        layout.addLayout(bar)
+        return page
 
     def _build_nk_graph_page(self) -> QWidget:
         """Step 11's tab: n1 and k1 vs wavelength on the same axis."""
@@ -5216,28 +5372,85 @@ class NdNkWindow(QDialog):
     # Requirements (footnotes and pop-ups)
     # ------------------------------------------------------------------
 
-    def _set_calculation(self, key: str) -> None:
-        """Step 1 choice: show steps 2-8 (absolute) or 2-11 (n1 and k1).
+    @staticmethod
+    def _family(calculation: Optional[str]) -> str:
+        """"t" for transmission, "r" for the reflectance calculations (and none)."""
+        return "t" if calculation == "t" else "r"
 
-        Results are kept when switching; steps 9-11 are only hidden.
+    def _family_modes(self) -> tuple[str, ...]:
+        """The modes the chosen calculation works on: T, or R0 and R60."""
+        if self.calculation == "t":
+            return ("T",)
+        return tuple(mode for mode, _angle in _ND_NK_MODES)
+
+    def _set_calculation(self, key: str) -> None:
+        """Step 1 choice: steps 2-8 (absolute), 2-11 (n1 and k1) or 2-5 (T).
+
+        Switching between absolute and n1/k1 keeps the results (steps 9-11 are
+        only hidden). Switching between reflectance and T clears them, after
+        asking: they come from different traces.
         """
+        if (
+            self.calculation is not None
+            and self._family(key) != self._family(self.calculation)
+            and self._has_results()
+        ):
+            answer = QMessageBox.question(
+                self,
+                "Switch Calculation?",
+                f"Switching to {'T (transmission)' if key == 't' else 'reflectance'} "
+                "clears the current results (they were calculated from the "
+                f"{'R₀ / R₆₀' if key == 't' else 'T'} traces). Continue?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._calc_buttons[self.calculation].setChecked(True)
+                return
+            self._clear_from("measurements")
         self.calculation = key
         self._calc_buttons[key].setChecked(True)
         self._apply_calculation_visibility()
-        self._update_footnotes()
-        if not self._has_results():
-            self._refresh_table()
+        self.sync_measurements()  # status lines for the modes now in use
+        self._refresh_table()
+
+    # Step groups shown per calculation (positions in _step_groups, from 1).
+    _T_PLOT_STEP = 12
+    _VISIBLE_STEPS = {
+        None: {1},
+        "absolute": set(range(1, 9)),
+        "nk": set(range(1, 12)),
+        "t": {1, 2, 3, 4, 12},
+    }
 
     def _apply_calculation_visibility(self) -> None:
-        last_step = {None: 1, "absolute": 8, "nk": 11}[self.calculation]
+        shown = self._VISIBLE_STEPS[self.calculation]
         for number, group in enumerate(self._step_groups, start=1):
-            group.setVisible(number <= last_step)
-        # The n1 / k1 graph tab belongs to the n1 and k1 calculation only.
-        nk_tab = self._results_tabs.indexOf(self._nk_plot_widget.parentWidget())
-        self._results_tabs.setTabVisible(nk_tab, self.calculation == "nk")
+            group.setVisible(number in shown)
+        t_mode = self.calculation == "t"
+        # Steps 3 and 4 are shared: their words follow the calculation.
+        self._relative_group.setTitle("3 · Transmittance" if t_mode else "3 · Relative reflectance")
+        self._relative_btn.setText("Calculate Transmittance" if t_mode else "Calculate Relative Reflectance")
+        self._relative_group.info_icon.set_text(
+            "T = (Sample − Baseline) / (Standard − Baseline): the transmittance "
+            "(the Standard is the 100 % reference)."
+            if t_mode
+            else "(Sample − Baseline) / (Standard − Baseline) for R₀ and R₆₀."
+        )
+        self._interp_refl_group.setTitle(
+            "4 · Interpolate transmittance" if t_mode else "4 · Interpolate reflectance"
+        )
+        self._interp_refl_btn.setText(
+            "Interpolate Transmittance" if t_mode else "Interpolate Reflectance"
+        )
+        for mode, label in self._measurement_labels.items():
+            label.setVisible(self.calculation is None or mode in self._family_modes())
+        # Graph tabs: reflectance (absolute / n1 and k1), n1 / k1, transmittance.
+        tabs = self._results_tabs
+        tabs.setTabVisible(tabs.indexOf(self._plot_widget.parentWidget()), not t_mode)
+        tabs.setTabVisible(tabs.indexOf(self._nk_plot_widget.parentWidget()), self.calculation == "nk")
+        tabs.setTabVisible(tabs.indexOf(self._t_plot_widget.parentWidget()), t_mode)
 
     def _missing_measurements(self, modes: Optional[tuple[str, ...]] = None) -> list[str]:
-        modes = modes or tuple(mode for mode, _angle in _ND_NK_MODES)
+        modes = modes or self._family_modes()
         return [
             f"{_display_mode(mode)} {slot}"
             for mode in modes
@@ -5246,18 +5459,18 @@ class NdNkWindow(QDialog):
         ]
 
     def _complete_modes(self) -> tuple[str, ...]:
-        """R0 / R60 with all of Baseline, Standard and Sample available."""
+        """Modes in use (R0 / R60, or T) with Baseline, Standard and Sample."""
         return tuple(
             mode
-            for mode, _angle in _ND_NK_MODES
+            for mode in self._family_modes()
             if all(self._measurement(mode, slot) is not None for slot in _ND_NK_SLOTS)
         )
 
     def _planned_modes(self) -> tuple[str, ...]:
         """The modes step 2 would average now: both for n1 and k1; for absolute
         reflectance, every mode that has all three traces (R0, R60 or both)."""
-        if self.calculation == "nk":
-            return tuple(mode for mode, _angle in _ND_NK_MODES)
+        if self.calculation in ("nk", "t"):
+            return self._family_modes()
         return self._complete_modes()
 
     def _result_modes(self) -> tuple[str, ...]:
@@ -5320,7 +5533,7 @@ class NdNkWindow(QDialog):
         if step == "average":
             if self.calculation is None:
                 needed.append("A choice in step 1: what to calculate")
-            elif self.calculation == "nk" and self._missing_measurements():
+            elif self.calculation in ("nk", "t") and self._missing_measurements():
                 needed.append(
                     "Measurements: " + ", ".join(self._missing_measurements())
                     + " (capture in the main window, or Import Measurement File)"
@@ -5347,7 +5560,10 @@ class NdNkWindow(QDialog):
                 needed.append("Averaged traces (step 2: Average All Traces)")
         elif step == "interp_refl":
             if self.relative is None:
-                needed.append("Relative reflectance (step 3)")
+                needed.append(
+                    "Transmittance (step 3)" if self.calculation == "t"
+                    else "Relative reflectance (step 3)"
+                )
             if self._axis() is not None:
                 problem = self._problem(self._reflectance_grid)
                 if problem:
@@ -5403,6 +5619,12 @@ class NdNkWindow(QDialog):
         elif step == "save_nk_graph":
             if not self.nk_plotted:
                 needed.append("A plotted graph (step 11: Plot n₁ and k₁)")
+        elif step == "plot_t":
+            if self.relative_interp is None or "T" not in self.relative_interp:
+                needed.append("Interpolated transmittance (step 4)")
+        elif step == "save_t_graph":
+            if not self.t_plotted:
+                needed.append("A plotted graph (step 5: Plot Transmittance)")
         elif step == "export":
             if self._model.columnCount() == 0:
                 needed.append("Something to export: measurements, or imported Si values")
@@ -5420,14 +5642,15 @@ class NdNkWindow(QDialog):
                 f"<span style='color:{self._NEEDS_COLOR}'>Choose what to calculate "
                 "above.</span>"
             )
-        elif self.calculation == "nk":
+        elif self.calculation in ("nk", "t"):
             self._set_footnote(
                 self._measurement_footnote,
                 [
                     f"{name} (capture in the main window, or Import Measurement File)"
                     for name in self._missing_measurements()
                 ],
-                "All six traces are available.",
+                "All six traces are available." if self.calculation == "nk"
+                else "All three T traces are available.",
             )
         elif not complete:
             self._set_footnote(
@@ -5540,6 +5763,14 @@ class NdNkWindow(QDialog):
             if self.nk_plotted
             else "Ready to plot.",
         )
+        self._set_footnote(
+            self._plot_t_footnote,
+            self._requirements("plot_t"),
+            f"Plotted (see the {_T_GRAPH_TAB} tab). Press again to redraw."
+            if self.t_plotted
+            else "Ready to plot.",
+        )
+        self._set_footnote(self._save_t_graph_footnote, self._requirements("save_t_graph"), "")
         self._set_footnote(self._save_graph_footnote, self._requirements("save_graph"), "")
         self._set_footnote(
             self._save_nk_graph_footnote, self._requirements("save_nk_graph"), ""
@@ -5566,9 +5797,7 @@ class NdNkWindow(QDialog):
 
     def _measurement_inputs(self) -> tuple[Optional[np.ndarray], ...]:
         return tuple(
-            self._measurement(mode, slot)
-            for mode, _angle in _ND_NK_MODES
-            for slot in _ND_NK_SLOTS
+            self._measurement(mode, slot) for mode in _ALL_MODES for slot in _ND_NK_SLOTS
         )
 
     def _axis(self) -> Optional[np.ndarray]:
@@ -5586,12 +5815,13 @@ class NdNkWindow(QDialog):
         )
 
     def sync_measurements(self) -> None:
-        """Update the measurement status and table; clear results if R0/R60 changed.
+        """Update the measurement status and table; clear results if the traces
+        they were calculated from (R0 / R60, or T) changed.
 
         Called whenever the main window refreshes its status bar, which it
         does after every capture, import and reset.
         """
-        for mode, _angle in _ND_NK_MODES:
+        for mode in _ALL_MODES:
             parts = []
             for slot in _ND_NK_SLOTS:
                 present = self._measurement(mode, slot) is not None
@@ -5604,18 +5834,15 @@ class NdNkWindow(QDialog):
 
         current = self._measurement_inputs()
         if self._results_inputs is not None and self._has_results():
+            watched = self._result_modes() or self._family_modes()
             changed = [
                 f"{_display_mode(mode)} {slot}"
                 for (mode, slot), old, new in zip(
-                    (
-                        (mode, slot)
-                        for mode, _angle in _ND_NK_MODES
-                        for slot in _ND_NK_SLOTS
-                    ),
+                    ((mode, slot) for mode in _ALL_MODES for slot in _ND_NK_SLOTS),
                     self._results_inputs,
                     current,
                 )
-                if old is not new
+                if mode in watched and old is not new
             ]
             if changed:
                 self._clear_from("measurements")
@@ -5662,6 +5889,8 @@ class NdNkWindow(QDialog):
                 self._nk_fit_dialog.results_cleared(had_nk)
         self.plotted = False
         self._plot_widget.clear()
+        if step in ("measurements", "average", "relative", "interp_refl"):
+            self._clear_t_plot()
 
     def _nk_d1_in_use(self) -> Optional[float]:
         """d1 used by the Nk run in progress, the kept runs or the stored result."""
@@ -5707,6 +5936,11 @@ class NdNkWindow(QDialog):
         if needed:
             self._show_requirements_popup("Not Ready Yet", needed)
             return
+        if self.calculation == "t":
+            title = {
+                "relative": "Calculating transmittance",
+                "interp_refl": "Interpolating transmittance",
+            }.get(step, title)
         action = {
             "average": self._average_all,
             "relative": self._calculate_relative,
@@ -5774,9 +6008,9 @@ class NdNkWindow(QDialog):
             f"{_display_mode(mode)} {int(np.isfinite(values).sum())} points"
             for mode, values in relative.items()
         )
+        what = "Transmittance" if "T" in relative else "Relative reflectance"
         return self._step_done(
-            f"Relative reflectance calculated: {counts} (edge points are N/A after "
-            "averaging)."
+            f"{what} calculated: {counts} (edge points are N/A after averaging)."
         )
 
     def _interpolate_reflectance(self) -> bool:
@@ -5803,8 +6037,9 @@ class NdNkWindow(QDialog):
         ):
             self.si_interp = None
             note = " The grid changed, so the interpolated Si values were cleared (redo step 6)."
+        what = "Transmittance" if "T" in result else "Relative reflectance"
         return self._step_done(
-            f"Relative reflectance interpolated onto {grid.size} points "
+            f"{what} interpolated onto {grid.size} points "
             f"({_trim_number(grid[0])}–{_trim_number(grid[-1])} nm, step {_trim_number(grid[1] - grid[0])} nm, {method}).{note}"
         )
 
@@ -5901,6 +6136,57 @@ class NdNkWindow(QDialog):
         """After a legend click: nothing to do, the view stays as set in the
         view-range boxes (automatic ranging is off once plotted)."""
 
+    def _clear_t_plot(self) -> None:
+        self.t_plotted = False
+        self._t_plot_widget.getPlotItem().clear()  # (also empties the legend)
+
+    def _on_plot_t_clicked(self) -> None:
+        """T step 5: plot the interpolated transmittance vs wavelength."""
+        needed = self._requirements("plot_t")
+        if needed:
+            self._show_requirements_popup("Not Ready Yet", needed)
+            return
+        self._clear_t_plot()
+        grid = np.asarray(self.relative_interp["grid"], dtype=np.float64)
+        self._t_plot_widget.plot(
+            grid,
+            np.asarray(self.relative_interp["T"], dtype=np.float64),
+            pen=pg.mkPen(color=_T_PLOT_COLOR, width=2),
+            name="T (transmittance)",
+            connect="finite",
+        )
+        self.t_plotted = True
+        self._reset_view("t")  # full wavelength range, transmittance 0 to 1
+        self._results_tabs.setCurrentIndex(
+            self._results_tabs.indexOf(self._t_plot_widget.parentWidget())
+        )
+        self._update_footnotes()
+        self._summary.setText(f"Transmittance plotted ({_T_GRAPH_TAB} tab).")
+
+    def _save_t_graph_image(self) -> None:
+        needed = self._requirements("save_t_graph")
+        if needed:
+            self._show_requirements_popup("Nothing to Save", needed)
+            return
+        default_name = f"transmittance_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        path_str, selected = QFileDialog.getSaveFileName(
+            self,
+            "Save Graph Image",
+            str(Path.home() / default_name),
+            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
+        )
+        if not path_str:
+            return
+        path = Path(path_str)
+        if path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+            path = path.with_suffix(".jpg" if "JPEG" in (selected or "") else ".png")
+        try:
+            ImageExporter(self._t_plot_widget.plotItem).export(str(path))
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Failed", str(exc))
+            return
+        QMessageBox.information(self, "Graph Saved", f"Saved graph image to:\n{path}")
+
     # ------------------------------------------------------------------
     # View range of the graph tabs: typed limits, applied while typing
     # ------------------------------------------------------------------
@@ -5955,12 +6241,17 @@ class NdNkWindow(QDialog):
         )
         if kind == "abs":
             self._reset_view_btn = reset
-        else:
+        elif kind == "nk":
             self._reset_nk_view_btn = reset
+        else:
+            self._reset_t_view_btn = reset
         return row
 
     def _view_plot(self, kind: str):
-        return self._plot_widget if kind == "abs" else self._nk_plot_widget
+        return getattr(self, {"abs": "_plot_widget", "nk": "_nk_plot_widget", "t": "_t_plot_widget"}[kind])
+
+    def _view_plotted(self, kind: str) -> bool:
+        return bool(getattr(self, {"abs": "plotted", "nk": "nk_plotted", "t": "t_plotted"}[kind]))
 
     @staticmethod
     def _view_pair(edit_from: QLineEdit, edit_to: QLineEdit) -> Optional[tuple[float, float]]:
@@ -6008,7 +6299,7 @@ class NdNkWindow(QDialog):
 
     def _on_view_range_changed(self, kind: str) -> None:
         """The view moved without the boxes (mouse drag / wheel): show it."""
-        plotted = self.plotted if kind == "abs" else self.nk_plotted
+        plotted = self._view_plotted(kind)
         if self._view_applying or not plotted:
             return
         view = self._view_plot(kind).getViewBox()
@@ -6069,6 +6360,11 @@ class NdNkWindow(QDialog):
         return -self._nice_upper(-low), high
 
     def _default_view(self, kind: str) -> Optional[tuple[float, float, float, float]]:
+        if kind == "t":
+            if self.relative_interp is None:
+                return None
+            grid = np.asarray(self.relative_interp["grid"], dtype=np.float64)
+            return float(grid[0]), float(grid[-1]), 0.0, 1.0
         if kind == "abs":
             if self.absolute is None:
                 return None
@@ -6089,7 +6385,7 @@ class NdNkWindow(QDialog):
     def _export_view(self, kind: str) -> Optional[tuple]:
         """The range shown in a graph tab (for the Excel chart): x pair and y
         pair, each None when not set."""
-        plotted = self.plotted if kind == "abs" else self.nk_plotted
+        plotted = self._view_plotted(kind)
         if not plotted:
             return None
         edits = self._view_edits[kind]
@@ -6260,14 +6556,14 @@ class NdNkWindow(QDialog):
         self._summary.setText(message)
 
     def _import_measurements(self) -> None:
-        """Load R0 / R60 Baseline, Standard and Sample traces from a file.
+        """Load R0 / R60 / T Baseline, Standard and Sample traces from a file.
 
         The file is read by the original parser (the Excel import block makes
         it accept Excel too) and stored by the main window's own
         _store_imported_dataset, exactly as Import CSV Data stores it: same
         wavelength-axis check, same "Replace Measurements" question, and the
-        main window's plot and status update too. Only R0 and R60 columns are
-        taken; T columns are left alone. The main window's status refresh then
+        main window's plot and status update too. R0, R60 and T columns are
+        taken (other modes are left alone). The main window's status refresh then
         calls sync_measurements, which clears the calculations.
         """
         path_str, _selected = QFileDialog.getOpenFileName(
@@ -6286,7 +6582,7 @@ class NdNkWindow(QDialog):
             return
 
         selected: dict[str, dict[str, np.ndarray]] = {}
-        for mode, _angle in _ND_NK_MODES:
+        for mode in _ALL_MODES:
             slots = {
                 slot: values
                 for slot, values in columns.get(mode, {}).items()
@@ -6306,13 +6602,12 @@ class NdNkWindow(QDialog):
             target = selected.setdefault(mode, {})
             for slot, values in unlabelled.items():
                 target.setdefault(slot, values)  # a labelled column wins, as in the original
-        nd_nk_modes = {mode for mode, _angle in _ND_NK_MODES}
         skipped = [
-            _display_mode(key) for key in columns if key is not None and key not in nd_nk_modes
+            _display_mode(key) for key in columns if key is not None and key not in _ALL_MODES
         ]
         skipped_text = (
-            " " + ", ".join(skipped) + " columns were skipped (this window only uses "
-            "R₀ and R₆₀; use Import CSV Data in the main window for those)."
+            " " + ", ".join(skipped) + " columns were skipped (this window uses R₀, "
+            "R₆₀ and T; use Import CSV Data in the main window for those)."
             if skipped
             else ""
         )
@@ -6320,7 +6615,7 @@ class NdNkWindow(QDialog):
             QMessageBox.warning(
                 self,
                 "Nothing to Import",
-                f"No R₀ or R₆₀ Baseline, Standard or Sample columns were found in {name}."
+                f"No R₀, R₆₀ or T Baseline, Standard or Sample columns were found in {name}."
                 + skipped_text,
             )
             return
@@ -6336,17 +6631,18 @@ class NdNkWindow(QDialog):
         )
 
     def _ask_unlabelled_mode(self, slots: list[str], file_name: str) -> Optional[str]:
-        """Ask whether columns without an R0_ / R60_ prefix are R0 or R60."""
+        """Ask whether columns without an R0_ / R60_ / T_ prefix are R0, R60 or T."""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("Which Measurement?")
         box.setText(
             f"The {', '.join(slots)} column(s) in {file_name} don't say whether "
-            "they are R₀ or R₆₀."
+            "they are R₀, R₆₀ or T."
         )
         box.setInformativeText("Load them as:")
         r0_btn = box.addButton("R₀ (0°)", QMessageBox.ButtonRole.AcceptRole)
         r60_btn = box.addButton("R₆₀ (60°)", QMessageBox.ButtonRole.AcceptRole)
+        t_btn = box.addButton("T (transmission)", QMessageBox.ButtonRole.AcceptRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         clicked = box.clickedButton()
@@ -6354,6 +6650,8 @@ class NdNkWindow(QDialog):
             return "R0"
         if clicked is r60_btn:
             return "R60"
+        if clicked is t_btn:
+            return "T"
         return None
 
     # ------------------------------------------------------------------
@@ -6439,7 +6737,7 @@ class NdNkWindow(QDialog):
         axis = self._axis()
         present = [
             (mode, slot)
-            for mode, _angle in _ND_NK_MODES
+            for mode in self._family_modes()  # R0 / R60, or T
             for slot in _ND_NK_SLOTS
             if self._measurement(mode, slot) is not None
         ]
@@ -6454,16 +6752,16 @@ class NdNkWindow(QDialog):
                         columns.append(
                             (f"{mode}_{slot}_Avg_W{window} (counts)", self.averages[(mode, slot)])
                         )
-            if self.relative is not None:  # 3. relative reflectance
+            if self.relative is not None:  # 3. relative reflectance (or transmittance)
                 for mode in self.relative:
-                    columns.append((f"{mode} Relative Reflectance", self.relative[mode]))
+                    name = "Transmittance" if mode == "T" else "Relative Reflectance"
+                    columns.append((f"{mode} {name}", self.relative[mode]))
         if self.relative_interp is not None:  # 4. interpolated reflectance
             columns.append(("Interp Wavelength (nm)", self.relative_interp["grid"]))
             for mode in self._result_modes():
-                columns.append(
-                    (f"{mode} Interpolated Relative Reflectance", self.relative_interp[mode])
-                )
-        if self.si_wavelength is not None:  # 5. imported Si values (right of step 4)
+                name = "Interpolated Transmittance" if mode == "T" else "Interpolated Relative Reflectance"
+                columns.append((f"{mode} {name}", self.relative_interp[mode]))
+        if self.si_wavelength is not None and self.calculation != "t":  # 5. imported Si values
             columns += [
                 ("Imported Si Wavelength (nm)", self.si_wavelength),
                 ("Imported Si n", self.si_n),
@@ -6542,6 +6840,9 @@ class NdNkWindow(QDialog):
                 nk_chart = self._export_nk_chart_spec(columns)
                 if nk_chart is not None:
                     charts.append((_NK_GRAPH_SHEET, nk_chart))
+                t_chart = self._export_t_chart_spec(columns)
+                if t_chart is not None:
+                    charts.append((_T_GRAPH_SHEET, t_chart))
                 _write_results_workbook(path, columns, charts, self._export_info_rows())
                 message = (
                     f"Saved to:\n{path}\n\nSheets: Data (the table)"
@@ -6611,6 +6912,43 @@ class NdNkWindow(QDialog):
             "note": f"Drawn from the Data sheet: the same curves as the app's {_ABS_GRAPH_TAB} tab.",
         }
 
+    def _export_t_chart_spec(
+        self, columns: list[tuple[str, np.ndarray]]
+    ) -> Optional[dict[str, object]]:
+        """The interpolated transmittance as an Excel chart (black line, 0 to 1,
+        black border, like the reflectance chart)."""
+        if self.relative_interp is None or "T" not in self.relative_interp:
+            return None
+        headers = [header for header, _values in columns]
+        x_name, y_name = "Interp Wavelength (nm)", "T Interpolated Transmittance"
+        if x_name not in headers or y_name not in headers:
+            return None
+        grid = np.asarray(self.relative_interp["grid"], dtype=np.float64)
+        x_view, y_view = (float(grid[0]), float(grid[-1])), (0.0, 1.0)
+        view = self._export_view("t")
+        if view is not None:
+            x_view = view[0] or x_view
+            y_view = view[1] or y_view
+        return {
+            "title": "Transmittance vs wavelength",
+            "x_title": "Wavelength (nm)",
+            "y_title": "Transmittance",
+            "x_min": x_view[0],
+            "x_max": x_view[1],
+            "y_min": y_view[0],
+            "y_max": y_view[1],
+            "plot_border": "000000",
+            "chart_border": "000000",
+            "series": [
+                {
+                    "name": "T (transmittance)", "color": "000000", "dashed": False,
+                    "x_column": headers.index(x_name), "y_column": headers.index(y_name),
+                    "length": grid.size,
+                }
+            ],
+            "note": f"Drawn from the Data sheet: the same curve as the app's {_T_GRAPH_TAB} tab.",
+        }
+
     def _export_nk_chart_spec(
         self, columns: list[tuple[str, np.ndarray]]
     ) -> Optional[dict[str, object]]:
@@ -6664,7 +7002,7 @@ class NdNkWindow(QDialog):
             ("Post Process results", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), True),
             (
                 "Calculation (step 1)",
-                {"absolute": "Absolute reflectance", "nk": "n₁ and k₁"}.get(
+                {"absolute": "Absolute reflectance", "nk": "n₁ and k₁", "t": "T (transmission)"}.get(
                     self.calculation or "", "not chosen"
                 ),
                 False,
@@ -6676,6 +7014,10 @@ class NdNkWindow(QDialog):
         ]
         if self.averages:
             rows.append(("Step 2: averaging window (points)", self.averages["window"], False))
+        if self.relative is not None and "T" in self.relative:
+            rows.append(
+                ("Step 3: transmittance", "(Sample − Baseline) / (Standard − Baseline)", False)
+            )
         if self.relative_interp is not None:
             grid = np.asarray(self.relative_interp["grid"])
             rows += [
@@ -6793,14 +7135,6 @@ class NdFitDialog(QDialog):
         root = QVBoxLayout(content)
         root.setContentsMargins(14, 14, 14, 6)
         root.setSpacing(10)
-        intro = NdNkWindow._note(
-            "Finds the film's refractive index n₁ and thickness d₁ at one "
-            "wavelength (k₁ fixed) so that the calculated R₀ and R₆₀ match the "
-            "absolute R₀ and R₆₀ from step 7. Same search as Optical_Nd_V7S.py, "
-            "with π."
-        )
-        root.addWidget(intro)
-
         inputs = QGroupBox("Inputs")
         inputs_layout = QVBoxLayout(inputs)
         inputs_layout.setSpacing(8)
@@ -6828,12 +7162,13 @@ class NdFitDialog(QDialog):
                 grid.addWidget(self._table_values, row, 1)
                 row += 1
         inputs_layout.addLayout(grid)
-        inputs_layout.addWidget(
-            NdNkWindow._note(
-                "n₁ is searched from start to start + range, and d₁ likewise, on a "
-                "100 × 100 grid; then twice more on a finer grid around the best "
-                "point (3 rounds, as in the script)."
-            )
+        _add_group_info(
+            inputs,
+            "Finds the film's refractive index n₁ and thickness d₁ at one wavelength "
+            "(k₁ fixed) so that the calculated R₀ and R₆₀ match the absolute R₀ and "
+            "R₆₀ from step 7. \n\n"
+            "n₁ is searched from start to start + range, and d₁ likewise, on a "
+            "100 × 100 grid; then twice more on a finer grid around the best point ",
         )
         # Fixed height: on a short screen the window scrolls instead of squeezing.
         inputs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -7379,14 +7714,6 @@ class NkFitDialog(QDialog):
         root = QVBoxLayout(left)
         root.setContentsMargins(14, 14, 10, 14)
         root.setSpacing(10)
-        root.addWidget(
-            NdNkWindow._note(
-                "Finds the film's n₁ and k₁ (d₁ fixed) at the interpolated "
-                "wavelengths in a range, so the calculated R₀ and R₆₀ match the "
-                "absolute R₀ and R₆₀ from step 7 (search of Optical_NK_V7S.py, with "
-                "π). Run several ranges with their own n₁ / k₁ ranges, then Finish."
-            )
-        )
         inputs = QGroupBox("Inputs")
         inputs_layout = QVBoxLayout(inputs)
         inputs_layout.setSpacing(8)
@@ -7425,15 +7752,19 @@ class NkFitDialog(QDialog):
                 grid.addWidget(self._wavelengths_label, row, 1)
                 row += 1
         inputs_layout.addLayout(grid)
-        inputs_layout.addWidget(
-            NdNkWindow._note(
-                "At each wavelength, n₁ is searched from start to start + range and "
-                "k₁ likewise on a 100 × 100 grid, then twice more on a finer grid "
-                "around the best point (3 rounds, as in the script). About 12 ms "
-                "per wavelength. The step sets which wavelengths are fitted: start, "
-                "start + step, … up to end; a wavelength between two table rows uses "
-                "values interpolated between them (as in the Nd fit)."
-            )
+        _add_group_info(
+            inputs,
+            "Finds the film's n₁ and k₁ (d₁ fixed) at the wavelengths of a range, "
+            "so the calculated R₀ and R₆₀ match the absolute R₀ and R₆₀ from step 7."
+            "Run several ranges with their own n₁ / k₁ ranges, then Finish.\n\n"
+            "d₁ comes from the Nd fit (step 9); a new Nd fit with another d₁ clears "
+            "the Nk runs.\n\n"
+            "At each wavelength, n₁ is searched from start to start + range and k₁ "
+            "likewise on a 100 × 100 grid, then twice more on a finer grid around "
+            "the best point . About 12 ms per wavelength.\n\n"
+            "The step sets which wavelengths are fitted: start, start + step, … up "
+            "to end; a wavelength between two table rows uses values interpolated "
+            "between them.",
         )
         # Grows with its notes (never squeezed; the column scrolls instead).
         inputs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
@@ -7450,12 +7781,13 @@ class NkFitDialog(QDialog):
 
         runs = QGroupBox("Runs (kept until Finish)")
         runs_layout = QVBoxLayout(runs)
-        runs_layout.addWidget(
-            NdNkWindow._note(
-                "The graph shows the latest run. Click another run (or the stored "
-                "result) to show it alongside; click again to hide it. Each new run "
-                "starts with a clean graph."
-            )
+        _add_group_info(
+            runs,
+            "The graph shows the latest run. Click another run (or the stored "
+            "result) to show it alongside; click again to hide it. Each new run "
+            "starts with a clean graph.\n\n"
+            "Runs are kept until you press Finish, which stores them merged "
+            "(Complete) or the ones you tick (Segments).",
         )
         self._runs_list = QListWidget()
         self._runs_list.setObjectName("nkRunsList")
@@ -7547,7 +7879,20 @@ class NkFitDialog(QDialog):
         table_layout.setSpacing(6)
         table_title = QLabel("Fitted points (runs on the graph)")
         table_title.setStyleSheet("font-weight: 600;")
-        table_layout.addWidget(table_title)
+        table_layout.addLayout(
+            _title_with_info(
+                table_title,
+                "The fitted points of the runs on the graph (filled in as a run "
+                "goes).\n\n"
+                "Error = (R₀ fit − R₀)² + (R₆₀ fit − R₆₀)² at that wavelength: one "
+                "number for the n₁, k₁ pair; smaller is better.\n\n"
+                "Red: error above the limit set below. Yellow ⚠: n₁ or k₁ ended at "
+                "the edge of its search range; widen that range and run those "
+                "wavelengths again. (k₁ at the bottom of a range that starts at about "
+                "0 is just k₁ = 0, so it isn't marked.)\n\n"
+                "Click a header to sort, e.g. by Error.",
+            )
+        )
         # Points worth a second look, marked in the graph and the table.
         self._error_limit = _NK_DEFAULT_ERROR_LIMIT
         limit_row = QHBoxLayout()
@@ -7588,14 +7933,6 @@ class NkFitDialog(QDialog):
         self._points_table.setSortingEnabled(True)
         self._points_table.sortByColumn(1, Qt.SortOrder.AscendingOrder)  # by wavelength
         table_layout.addWidget(self._points_table, stretch=1)
-        table_layout.addWidget(
-            NdNkWindow._note(
-                "Error = (R₀ fit − R₀)² + (R₆₀ fit − R₆₀)² at that wavelength (one "
-                "number for the n₁, k₁ pair; smaller is better). ⚠ = n₁ or k₁ ended "
-                "at the edge of its search range: widen that range and run those "
-                "wavelengths again. Click a header to sort (e.g. by Error)."
-            )
-        )
         table_box.setMinimumWidth(330)
         self._points_live_rows = 0  # rows of the run in progress already in the table
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -7734,8 +8071,7 @@ class NkFitDialog(QDialog):
         if fit is not None:
             self._d1_source.setText(
                 f"<span style='color:{ready}'>From the Nd fit at "
-                f"{_trim_number(fit['wavelength'])} nm.</span> <span style='color:#8a93a3'>A new "
-                "Nd fit with another d₁ clears the Nk runs.</span>"
+                f"{_trim_number(fit['wavelength'])} nm.</span>"
             )
         else:
             self._d1_source.setText(
