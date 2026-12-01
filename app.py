@@ -5139,6 +5139,7 @@ class NdNkWindow(QDialog):
         )
         self._plot_legend.setZValue(10)
         self._plot_widget.setTitle("Absolute reflectance and bare-Si reflectance vs wavelength")
+        graph_layout.addLayout(self._build_view_range_row("abs", "Reflectance"))
         graph_layout.addWidget(self._plot_widget, stretch=1)
         graph_bar = QHBoxLayout()
         self._save_graph_footnote = self._footnote()
@@ -5179,6 +5180,7 @@ class NdNkWindow(QDialog):
             pen=pg.mkPen(80, 86, 96),
         )
         self._nk_plot_legend.setZValue(20)
+        layout.addLayout(self._build_view_range_row("nk", "n₁, k₁"))
         layout.addWidget(self._nk_plot_widget, stretch=1)
         bar = QHBoxLayout()
         self._save_nk_graph_footnote = self._footnote()
@@ -5876,8 +5878,8 @@ class NdNkWindow(QDialog):
             curve.setZValue(z)  # sample curves on top of the Si curves
             # Refit the axes when a curve is hidden or shown from the legend.
             curve.visibleChanged.connect(self._refit_plot)
-        self._refit_plot()
         self.plotted = True
+        self._reset_view("abs")  # full wavelength range, reflectance 0 to 1
         self._results_tabs.setCurrentIndex(1)
         self._update_footnotes()
         self._summary.setText(
@@ -5885,14 +5887,202 @@ class NdNkWindow(QDialog):
         )
 
     def _refit_plot(self) -> None:
-        """Fit the wavelength axis to the visible curves (after a legend click);
-        the reflectance axis stays 0 to 1."""
-        view = self._plot_widget.getViewBox()
-        view.enableAutoRange(axis=pg.ViewBox.XAxis)
-        view.updateAutoRange()
-        view.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
-        # 0 to 1, with a sliver of room so the 0 and 1.0 labels are not cut off.
-        view.setYRange(0.0, 1.0, padding=0.02)
+        """After a legend click: nothing to do, the view stays as set in the
+        view-range boxes (automatic ranging is off once plotted)."""
+
+    # ------------------------------------------------------------------
+    # View range of the graph tabs: typed limits, applied while typing
+    # ------------------------------------------------------------------
+    _VIEW_Y_PADDING = 0.02  # a sliver above/below so the edge labels show
+
+    def _build_view_range_row(self, kind: str, y_name: str) -> QHBoxLayout:
+        """"View: Wavelength [from] to [to] nm   <y_name> [from] to [to]   Reset view".
+        The graph follows every change; the mouse (drag / wheel) updates the boxes."""
+        if not hasattr(self, "_view_edits"):
+            self._view_edits: dict[str, dict[str, QLineEdit]] = {}
+            self._view_applying = False
+            self._view_actual: dict[str, Optional[tuple]] = {}
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        title = QLabel("View range")
+        title.setStyleSheet("font-weight: 600;")
+        row.addWidget(title)
+        edits: dict[str, QLineEdit] = {}
+        for key_from, key_to, label, unit in (
+            ("x0", "x1", "Wavelength", "nm"),
+            ("y0", "y1", y_name, ""),
+        ):
+            row.addSpacing(10)
+            row.addWidget(QLabel(label))
+            for key in (key_from, key_to):
+                if key == key_to:
+                    row.addWidget(QLabel("to"))
+                edit = QLineEdit()
+                edit.setFixedWidth(84)
+                edit.setStyleSheet(_VIEW_RANGE_STYLE)
+                validator = QDoubleValidator(-1.0e6, 1.0e6, 10, edit)
+                validator.setNotation(QDoubleValidator.Notation.StandardNotation)
+                edit.setValidator(validator)
+                edit.setToolTip("Type a value: the graph follows as you type.")
+                edit.textChanged.connect(lambda _text, k=kind: self._apply_view_from_boxes(k))
+                edits[key] = edit
+                row.addWidget(edit)
+            if unit:
+                row.addWidget(QLabel(unit))
+        row.addSpacing(10)
+        reset = QPushButton("Reset view")
+        reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset.setToolTip("Back to the full wavelength range and the default axis.")
+        reset.clicked.connect(lambda _checked=False, k=kind: self._reset_view(k))
+        row.addWidget(reset)
+        row.addStretch(1)
+        self._view_edits[kind] = edits
+        self._view_actual[kind] = None
+        # Mouse zoom / pan writes the new range back into the boxes.
+        self._view_plot(kind).getViewBox().sigRangeChanged.connect(
+            lambda *_a, k=kind: self._on_view_range_changed(k)
+        )
+        if kind == "abs":
+            self._reset_view_btn = reset
+        else:
+            self._reset_nk_view_btn = reset
+        return row
+
+    def _view_plot(self, kind: str):
+        return self._plot_widget if kind == "abs" else self._nk_plot_widget
+
+    @staticmethod
+    def _view_pair(edit_from: QLineEdit, edit_to: QLineEdit) -> Optional[tuple[float, float]]:
+        """(from, to) when both are numbers and from < to, else None."""
+        try:
+            low = float(edit_from.text().strip())
+            high = float(edit_to.text().strip())
+        except ValueError:
+            return None
+        if not (np.isfinite(low) and np.isfinite(high)) or low >= high:
+            return None
+        return low, high
+
+    def _apply_view_from_boxes(self, kind: str) -> None:
+        """Show the typed range; a pair that can't be used is outlined in red
+        and that axis is left as it is."""
+        edits = self._view_edits[kind]
+        x_pair = self._view_pair(edits["x0"], edits["x1"])
+        y_pair = self._view_pair(edits["y0"], edits["y1"])
+        for pair, keys in ((x_pair, ("x0", "x1")), (y_pair, ("y0", "y1"))):
+            empty = all(not edits[k].text().strip() for k in keys)
+            for k in keys:
+                bad = pair is None and not empty
+                if bool(edits[k].property("viewInvalid")) != bad:
+                    edits[k].setProperty("viewInvalid", bad)
+                    edits[k].style().unpolish(edits[k])
+                    edits[k].style().polish(edits[k])
+        view = self._view_plot(kind).getViewBox()
+        self._view_applying = True
+        try:
+            if x_pair is not None:
+                view.enableAutoRange(axis=pg.ViewBox.XAxis, enable=False)
+                view.setXRange(*x_pair, padding=0)
+            if y_pair is not None:
+                view.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
+                view.setYRange(*y_pair, padding=self._VIEW_Y_PADDING)
+        finally:
+            self._view_applying = False
+        self._view_actual[kind] = self._rounded_view(view)
+
+    @staticmethod
+    def _rounded_view(view) -> tuple:
+        (x0, x1), (y0, y1) = view.viewRange()
+        return tuple(round(float(v), 9) for v in (x0, x1, y0, y1))
+
+    def _on_view_range_changed(self, kind: str) -> None:
+        """The view moved without the boxes (mouse drag / wheel): show it."""
+        plotted = self.plotted if kind == "abs" else self.nk_plotted
+        if self._view_applying or not plotted:
+            return
+        view = self._view_plot(kind).getViewBox()
+        now = self._rounded_view(view)
+        if self._view_actual.get(kind) == now:
+            return  # same range (e.g. the window was resized)
+        x0, x1, y0, y1 = now
+        span = y1 - y0
+        pad = span * self._VIEW_Y_PADDING / (1 + 2 * self._VIEW_Y_PADDING)
+        edits = self._view_edits[kind]
+        for key, value, digits in (
+            ("x0", x0, 2), ("x1", x1, 2), ("y0", y0 + pad, 4), ("y1", y1 - pad, 4),
+        ):
+            edits[key].blockSignals(True)
+            edits[key].setText(_trim_number(round(value, digits)))
+            edits[key].blockSignals(False)
+        self._view_actual[kind] = now
+
+    def _set_view_boxes(self, kind: str, x0, x1, y0, y1) -> None:
+        """Fill the boxes (None keeps a box as it is) and show that range."""
+        edits = self._view_edits[kind]
+        for key, value in (("x0", x0), ("x1", x1), ("y0", y0), ("y1", y1)):
+            if value is None:
+                continue
+            edits[key].blockSignals(True)
+            edits[key].setText(_trim_number(value))
+            edits[key].blockSignals(False)
+        self._apply_view_from_boxes(kind)
+
+    @staticmethod
+    def _nice_upper(value: float) -> float:
+        """A round number a little above value (2.31 -> 2.4, 0.0672 -> 0.068)."""
+        if not np.isfinite(value) or value <= 0:
+            return 1.0
+        step = 10.0 ** (np.floor(np.log10(value)) - 1)
+        return float(np.round(np.ceil(value * 1.05 / step) * step, 10))
+
+    def _nk_default_y(self, x_pair: Optional[tuple[float, float]]) -> Optional[tuple[float, float]]:
+        """0 to just above the largest n1 / k1 shown (in the wavelength range)."""
+        values = []
+        for curve in self._nk_plot_curves:
+            if not curve.isVisible():
+                continue
+            x, y = curve.getData()
+            if x is None:
+                continue
+            ok = np.isfinite(x) & np.isfinite(y)
+            if x_pair is not None:
+                ok &= (x >= x_pair[0]) & (x <= x_pair[1])
+            values.append(np.asarray(y)[ok])
+        values = np.concatenate(values) if values else np.array([])
+        if values.size == 0:
+            return None
+        low = float(values.min())
+        high = self._nice_upper(float(values.max()))
+        if low >= 0:
+            return 0.0, high
+        return -self._nice_upper(-low), high
+
+    def _default_view(self, kind: str) -> Optional[tuple[float, float, float, float]]:
+        if kind == "abs":
+            if self.absolute is None:
+                return None
+            grid = np.asarray(self.absolute["grid"], dtype=np.float64)
+            return float(grid[0]), float(grid[-1]), 0.0, 1.0
+        if self.nk_fit is None:
+            return None
+        wavelengths = np.asarray(self.nk_fit["wavelength"], dtype=np.float64)
+        x_pair = (float(np.nanmin(wavelengths)), float(np.nanmax(wavelengths)))
+        y_pair = self._nk_default_y(None) or (0.0, 1.0)
+        return x_pair + y_pair
+
+    def _reset_view(self, kind: str) -> None:
+        default = self._default_view(kind)
+        if default is not None:
+            self._set_view_boxes(kind, *default)
+
+    def _export_view(self, kind: str) -> Optional[tuple]:
+        """The range shown in a graph tab (for the Excel chart): x pair and y
+        pair, each None when not set."""
+        plotted = self.plotted if kind == "abs" else self.nk_plotted
+        if not plotted:
+            return None
+        edits = self._view_edits[kind]
+        return self._view_pair(edits["x0"], edits["x1"]), self._view_pair(edits["y0"], edits["y1"])
 
     def _clear_nk_plot(self) -> None:
         """Remove step 11's curves (the stored n1 / k1 changed or was cleared)."""
@@ -5939,8 +6129,8 @@ class NdNkWindow(QDialog):
             # Refit the axes when a curve is hidden or shown from the legend.
             curve.visibleChanged.connect(self._refit_nk_plot)
             self._nk_plot_curves.append(curve)
-        self._refit_nk_plot()
         self.nk_plotted = True
+        self._reset_view("nk")  # all wavelengths, 0 to just above the largest value
         self._results_tabs.setCurrentIndex(
             self._results_tabs.indexOf(self._nk_plot_widget.parentWidget())
         )
@@ -5948,10 +6138,14 @@ class NdNkWindow(QDialog):
         self._summary.setText(f"n₁ and k₁ plotted ({_NK_GRAPH_TAB} tab).")
 
     def _refit_nk_plot(self) -> None:
-        """Fit the axes to the visible curves (after a legend click)."""
-        view = self._nk_plot_widget.getPlotItem().vb
-        view.enableAutoRange()
-        view.updateAutoRange()
+        """After a legend click: keep the wavelength range, fit the n1/k1 axis
+        to the curves still shown (e.g. hide n1 to see k1 in detail)."""
+        edits = self._view_edits["nk"]
+        x_pair = self._view_pair(edits["x0"], edits["x1"])
+        y_range = self._nk_default_y(x_pair)
+        if y_range is None:
+            return
+        self._set_view_boxes("nk", None, None, *y_range)
 
     def _save_nk_graph_image(self) -> None:
         needed = self._requirements("save_nk_graph")
@@ -6380,14 +6574,20 @@ class NdNkWindow(QDialog):
             )
         if not series:
             return None
+        # Same range as the graph tab (default: all wavelengths, 0 to 1).
+        x_view, y_view = (float(grid[0]), float(grid[-1])), (0.0, 1.0)
+        view = self._export_view("abs")
+        if view is not None:
+            x_view = view[0] or x_view
+            y_view = view[1] or y_view
         return {
             "title": "Absolute reflectance and bare-Si reflectance vs wavelength",
             "x_title": "Wavelength (nm)",
             "y_title": "Reflectance",
-            "x_min": float(grid[0]),
-            "x_max": float(grid[-1]),
-            "y_min": 0.0,
-            "y_max": 1.0,
+            "x_min": x_view[0],
+            "x_max": x_view[1],
+            "y_min": y_view[0],
+            "y_max": y_view[1],
             "plot_border": "000000",
             "chart_border": "000000",
             "series": series,
@@ -6424,7 +6624,7 @@ class NdNkWindow(QDialog):
             for key, name, column in (("n1", "n₁", "Fitted n1"), ("k1", "k₁", "Fitted k1"))
             for block, (first, count) in enumerate(blocks)
         ]
-        return {
+        spec = {
             "title": "n₁ and k₁ vs wavelength",
             "x_title": "Wavelength (nm)",
             "y_title": "n₁ and k₁",
@@ -6433,6 +6633,15 @@ class NdNkWindow(QDialog):
             "series": series,
             "note": f"Drawn from the Data sheet: the same curves as the app's {_NK_GRAPH_TAB} tab.",
         }
+        # Same range as the graph tab when it is plotted (else all wavelengths,
+        # automatic n1/k1 axis).
+        view = self._export_view("nk")
+        if view is not None:
+            if view[0] is not None:
+                spec["x_min"], spec["x_max"] = view[0]
+            if view[1] is not None:
+                spec["y_min"], spec["y_max"] = view[1]
+        return spec
 
     def _export_info_rows(self) -> list[tuple[object, object, bool]]:
         """Settings and fit results for the "Settings and fits" sheet."""
@@ -6864,6 +7073,10 @@ QListWidget#nkRunsList::indicator {
 }
 QListWidget#nkRunsList::indicator:checked { border: 1px solid #4fc3f7; background-color: #4fc3f7; }
 QLineEdit#nkD1Field { background-color: #161a20; color: #c8ccd4; border: 1px dashed #3a414d; }
+"""
+# View-range boxes above the graphs: red outline while a pair can't be used.
+_VIEW_RANGE_STYLE = """
+QLineEdit[viewInvalid="true"] { border: 1px solid #e57373; }
 """
 
 
