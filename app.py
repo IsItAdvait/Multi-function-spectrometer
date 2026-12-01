@@ -4044,8 +4044,12 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QGridLayout,
     QListWidget,
     QListWidgetItem,
+    QAbstractItemView,
     QRadioButton,
+    QSplitter,
     QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
 )
 import zipfile as _zipfile  # noqa: E402
 from xml.sax.saxutils import escape as _xml_escape  # noqa: E402
@@ -4371,8 +4375,14 @@ def _xlsx_chart(chart: dict[str, object]) -> str:
             f"<c:tx><c:v>{_xlsx_text(series['name'])}</c:v></c:tx>"
             f'<c:spPr><a:ln w="19050" cap="rnd"><a:solidFill><a:srgbClr val="{series["color"]}"/>'
             f"</a:solidFill>{dash}<a:round/></a:ln></c:spPr>"
-            '<c:marker><c:symbol val="none"/></c:marker>'
-            f"<c:xVal>{_xlsx_num_ref(series['x_ref'], series['x'])}</c:xVal>"
+            + (
+                '<c:marker><c:symbol val="circle"/><c:size val="4"/><c:spPr><a:solidFill>'
+                f'<a:srgbClr val="{series["color"]}"/></a:solidFill><a:ln><a:noFill/></a:ln>'
+                "</c:spPr></c:marker>"
+                if series.get("marker")
+                else '<c:marker><c:symbol val="none"/></c:marker>'
+            )
+            + f"<c:xVal>{_xlsx_num_ref(series['x_ref'], series['x'])}</c:xVal>"
             f"<c:yVal>{_xlsx_num_ref(series['y_ref'], series['y'])}</c:yVal>"
             '<c:smooth val="0"/></c:ser>'
         )
@@ -4501,6 +4511,7 @@ def _write_results_workbook(
                     "name": s["name"], "color": s["color"], "dashed": s["dashed"],
                     "secondary": s.get("secondary", False),
                     "legend": s.get("legend", True),
+                    "marker": s.get("marker", False),
                     "x_ref": f"'Data'!${letters[x_col]}${top}:${letters[x_col]}${bottom}",
                     "y_ref": f"'Data'!${letters[y_col]}${top}:${letters[y_col]}${bottom}",
                     "x": arrays[x_col][first:first + n], "y": arrays[y_col][first:first + n],
@@ -5067,8 +5078,8 @@ class NdNkWindow(QDialog):
         layout.addWidget(
             self._note(
                 "Plots the stored n₁ and k₁ from step 10 against wavelength in one "
-                "graph, on the same axis. Click a legend entry to hide or show that "
-                "curve."
+                "graph, on the same axis: a dot on each calculated point, the line "
+                "only shows the trend. Click a legend entry to hide or show that curve."
             )
         )
         return group
@@ -6094,16 +6105,17 @@ class NdNkWindow(QDialog):
         self.nk_plotted = False
 
     @staticmethod
-    def _with_gaps(wavelengths: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Drop missing values and break the line where wavelengths are missing
-        (runs kept as separate segments), so no line is drawn across a gap."""
+    def _with_gaps(
+        wavelengths: np.ndarray, values: np.ndarray, runs: Optional[list] = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Drop missing values and break the line where no kept run covers the
+        wavelengths (runs kept as separate segments), so no line crosses a gap."""
         ok = np.isfinite(values) & np.isfinite(wavelengths)
         x = np.asarray(wavelengths, dtype=np.float64)[ok]
         y = np.asarray(values, dtype=np.float64)[ok]
-        if x.size < 3:
+        if x.size < 2:
             return x, y
-        steps = np.diff(x)
-        breaks = np.flatnonzero(steps > 1.5 * float(np.median(steps)))
+        breaks = _nk_cut_positions(x, runs)
         if breaks.size:
             x = np.insert(x, breaks + 1, np.nan)
             y = np.insert(y, breaks + 1, np.nan)
@@ -6120,9 +6132,14 @@ class NdNkWindow(QDialog):
         fit = self.nk_fit
         wavelengths = np.asarray(fit["wavelength"], dtype=np.float64)
         for key, name in (("n1", "n₁"), ("k1", "k₁")):
-            x, y = self._with_gaps(wavelengths, np.asarray(fit[key], dtype=np.float64))
+            x, y = self._with_gaps(
+                wavelengths, np.asarray(fit[key], dtype=np.float64), fit.get("runs")
+            )
+            # A dot on each calculated point; the line only joins them (trend).
             curve = pg.PlotDataItem(
-                x, y, pen=pg.mkPen(color=_NK_PLOT_COLORS[key], width=2), connect="finite"
+                x, y, pen=pg.mkPen(color=_NK_PLOT_COLORS[key], width=1.5), connect="finite",
+                symbol="o", symbolSize=6, symbolBrush=pg.mkBrush(*_NK_PLOT_COLORS[key]),
+                symbolPen=pg.mkPen(20, 22, 27),
             )
             item.addItem(curve)  # (no name: the legend entry is added below)
             self._nk_plot_legend.addItem(curve, name)
@@ -6606,12 +6623,9 @@ class NdNkWindow(QDialog):
         wavelengths = np.asarray(self.nk_fit["wavelength"], dtype=np.float64)
         # Blocks of rows without a wavelength gap (runs kept as separate
         # segments): one series each, so Excel draws no line across a gap.
-        blocks = [(0, wavelengths.size)]
-        if wavelengths.size >= 3:
-            steps = np.diff(wavelengths)
-            cuts = (np.flatnonzero(steps > 1.5 * float(np.median(steps))) + 1).tolist()
-            edges = [0] + cuts + [wavelengths.size]
-            blocks = [(a, b - a) for a, b in zip(edges[:-1], edges[1:])]
+        cuts = (_nk_cut_positions(wavelengths, self.nk_fit.get("runs")) + 1).tolist()
+        edges = [0] + cuts + [wavelengths.size]
+        blocks = [(a, b - a) for a, b in zip(edges[:-1], edges[1:])]
         series = [
             {
                 "name": name, "color": "%02X%02X%02X" % _NK_PLOT_COLORS[key], "dashed": False,
@@ -6620,6 +6634,7 @@ class NdNkWindow(QDialog):
                 "first": first,
                 "length": count,
                 "legend": block == 0,
+                "marker": True,  # a dot on each calculated point
             }
             for key, name, column in (("n1", "n₁", "Fitted n1"), ("k1", "k₁", "Fitted k1"))
             for block, (first, count) in enumerate(blocks)
@@ -6725,7 +6740,8 @@ class NdNkWindow(QDialog):
                 rows += [
                     (
                         f"Run {run['id']}",
-                        f"{run['start']:g}–{run['end']:g} nm · d₁ {run['d1']:.6f} nm · n₁ "
+                        f"{run['start']:g}–{run['end']:g} nm, step {_trim_number(run['step'])} nm · "
+                        f"d₁ {run['d1']:.6f} nm · n₁ "
                         f"{_plain_number(run['n1_start'])} + {_plain_number(run['n1_range'])} · "
                         f"k₁ {_plain_number(run['k1_start'])} + {_plain_number(run['k1_range'])} · "
                         f"{used} stored value{'s' if used != 1 else ''}",
@@ -7059,10 +7075,18 @@ class NdFitDialog(QDialog):
         )
 
 
+# Run colours: no red, orange or yellow, so the point marks below stand out.
 _NK_SEGMENT_COLORS: tuple[tuple[int, int, int], ...] = (
-    (79, 195, 247), (255, 183, 77), (129, 199, 132), (229, 115, 115),
-    (186, 104, 200), (255, 213, 79), (77, 182, 172), (240, 98, 146),
+    (79, 195, 247), (129, 199, 132), (186, 104, 200), (77, 182, 172),
+    (121, 134, 203), (206, 147, 216), (144, 164, 174), (161, 136, 127),
 )
+# Point marks in the Nk Fit graph and its table.
+_NK_FLAG_COLOR = (255, 235, 59)  # yellow: n1 / k1 ended at the edge of its search range
+_NK_BAD_COLOR = (244, 67, 54)  # red: error above the limit set in the window
+_NK_DEFAULT_ERROR_LIMIT = 1e-5  # (R0 and R60 off by about 0.003 together)
+# k1 at the bottom of a range starting at about 0 is k1 = 0 (it can't be
+# negative): a real answer, not marked as a caution.
+_NK_K1_ZERO_START = 1e-6
 _NK_RESULT_KEYS = ("n1", "k1", "error", "r0_fit", "r60_fit")
 # Runs list in the Nk Fit window: a tick box per row shows what is on the graph.
 _NK_RUNS_LIST_STYLE = """
@@ -7126,12 +7150,29 @@ def _plain_number(value: float) -> str:
     return text if text not in ("", "-0") else "0"
 
 
+def _nk_cut_positions(wavelengths: np.ndarray, runs: Optional[list]) -> np.ndarray:
+    """Indexes i where the line from point i to i + 1 must break: no kept run
+    covers both wavelengths (a gap between runs kept as separate segments).
+    Runs may use different steps, so spacing alone can't tell a gap."""
+    x = np.asarray(wavelengths, dtype=np.float64)
+    if x.size < 2:
+        return np.zeros(0, dtype=int)
+    if not runs:  # (no run ranges known: fall back to unusual spacing)
+        steps = np.diff(x)
+        return np.flatnonzero(steps > 1.5 * float(np.median(steps)))
+    covered = np.zeros(x.size - 1, dtype=bool)
+    for run in runs:
+        low, high = float(run["start"]) - 1e-9, float(run["end"]) + 1e-9
+        covered |= (x[:-1] >= low) & (x[1:] <= high)
+    return np.flatnonzero(~covered)
+
+
 def _nk_segment_text(segment: dict[str, object]) -> str:
     fitted = int(np.isfinite(np.asarray(segment["n1"])).sum())
     n1_low, k1_low = segment["n1_start"], segment["k1_start"]
     return (
-        f"Run {segment['id']}: {segment['start']:g}–{segment['end']:g} nm · "
-        f"{fitted} wavelengths · n₁ {_plain_number(n1_low)}–"
+        f"Run {segment['id']}: {segment['start']:g}–{segment['end']:g} nm, step "
+        f"{_trim_number(segment['step'])} nm · {fitted} wavelengths · n₁ {_plain_number(n1_low)}–"
         f"{_plain_number(n1_low + segment['n1_range'])} · k₁ {_plain_number(k1_low)}–"
         f"{_plain_number(k1_low + segment['k1_range'])} · d₁ {segment['d1']:.4f} nm"
     )
@@ -7155,6 +7196,21 @@ def _nk_edge_text(segment: dict[str, object]) -> str:
                     f"{'s' if hits.size != 1 else ''} ({span}): {meaning}"
                 )
     return "; ".join(notes)
+
+
+class _SortItem(QTableWidgetItem):
+    """Table cell sorted by its number (UserRole), not by its text."""
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:  # noqa: D105
+        mine = self.data(Qt.ItemDataRole.UserRole)
+        theirs = other.data(Qt.ItemDataRole.UserRole)
+        try:
+            a, b = float(mine), float(theirs)
+        except (TypeError, ValueError):
+            return super().__lt__(other)
+        a = math.inf if math.isnan(a) else a  # N/A sorts last
+        b = math.inf if math.isnan(b) else b
+        return a < b
 
 
 class _NkFitThread(QThread):
@@ -7283,12 +7339,20 @@ class NkFitDialog(QDialog):
         ("d1", "d₁ (nm)", ""),
         ("wl_start", "Wavelength start (nm)", ""),
         ("wl_end", "Wavelength end (nm)", ""),
+        ("wl_step", "Wavelength step (nm)", ""),
         ("n1_start", "n₁ start", "1.45"),
         ("n1_range", "n₁ range (Δn₁)", "0.05"),
         ("k1_start", "k₁ start", "0.000001"),
         ("k1_range", "k₁ range (Δk₁)", "0.1"),
     )
     _STORED_COLOR = (235, 235, 235)
+    _POINT_COLUMNS = (
+        ("Run", "Run the point comes from (Stored = the stored result)"),
+        ("λ (nm)", "Wavelength"),
+        ("n₁", "Fitted n₁ (⚠: at the edge of its search range)"),
+        ("k₁", "Fitted k₁ (⚠: at the edge of its search range)"),
+        ("Error", "(R₀ fit − R₀)² + (R₆₀ fit − R₆₀)²: smaller is better"),
+    )
 
     def __init__(self, owner: NdNkWindow) -> None:
         super().__init__(
@@ -7334,7 +7398,7 @@ class NkFitDialog(QDialog):
         row = 0
         for key, label, default in self._FIELDS:
             edit = QLineEdit(default)
-            decimals = 3 if key.startswith("wl_") else 6
+            decimals = 10 if key.startswith("wl_") else 6  # any decimals can be typed
             validator = QDoubleValidator(0.0, 1.0e6, decimals, edit)
             validator.setNotation(QDoubleValidator.Notation.StandardNotation)
             validator.setLocale(QLocale.c())
@@ -7354,7 +7418,7 @@ class NkFitDialog(QDialog):
                 self._d1_source.setWordWrap(True)
                 grid.addWidget(self._d1_source, row, 1)
                 row += 1
-            if key == "wl_end":
+            if key == "wl_step":
                 self._wavelengths_label = QLabel("")
                 self._wavelengths_label.setTextFormat(Qt.TextFormat.RichText)
                 self._wavelengths_label.setWordWrap(True)
@@ -7366,10 +7430,13 @@ class NkFitDialog(QDialog):
                 "At each wavelength, n₁ is searched from start to start + range and "
                 "k₁ likewise on a 100 × 100 grid, then twice more on a finer grid "
                 "around the best point (3 rounds, as in the script). About 12 ms "
-                "per wavelength."
+                "per wavelength. The step sets which wavelengths are fitted: start, "
+                "start + step, … up to end; a wavelength between two table rows uses "
+                "values interpolated between them (as in the Nd fit)."
             )
         )
-        inputs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        # Grows with its notes (never squeezed; the column scrolls instead).
+        inputs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         root.addWidget(inputs)
 
         self._run_btn = QPushButton("Run Nk Fit")
@@ -7463,7 +7530,82 @@ class NkFitDialog(QDialog):
         self._legend = self._n_plot.addLegend(
             offset=(-10, 10), brush=pg.mkBrush(26, 29, 35, 230), pen=pg.mkPen(80, 86, 96)
         )
-        right.addWidget(self._plots, stretch=1)
+        # What the coloured points mean (legend only; nothing is drawn by these).
+        for color, text in (
+            (_NK_BAD_COLOR, "error above the limit"),
+            (_NK_FLAG_COLOR, "at the edge of its range (⚠)"),
+        ):
+            sample = pg.ScatterPlotItem(
+                symbol="o", size=9, brush=pg.mkBrush(*color), pen=pg.mkPen(None)
+            )
+            self._legend.addItem(sample, text)
+        # Beside the plots: the fitted points of the runs on the graph, with
+        # their error (filled in as points are calculated).
+        table_box = QWidget()
+        table_layout = QVBoxLayout(table_box)
+        table_layout.setContentsMargins(6, 0, 0, 0)
+        table_layout.setSpacing(6)
+        table_title = QLabel("Fitted points (runs on the graph)")
+        table_title.setStyleSheet("font-weight: 600;")
+        table_layout.addWidget(table_title)
+        # Points worth a second look, marked in the graph and the table.
+        self._error_limit = _NK_DEFAULT_ERROR_LIMIT
+        limit_row = QHBoxLayout()
+        limit_row.addWidget(QLabel("Mark red when error is above"))
+        self._error_limit_edit = QLineEdit(f"{_NK_DEFAULT_ERROR_LIMIT:g}")
+        self._error_limit_edit.setFixedWidth(90)
+        self._error_limit_edit.setStyleSheet(_VIEW_RANGE_STYLE)
+        limit_validator = QDoubleValidator(0.0, 1.0e6, 30, self._error_limit_edit)
+        limit_validator.setNotation(QDoubleValidator.Notation.ScientificNotation)
+        limit_validator.setLocale(QLocale.c())
+        self._error_limit_edit.setValidator(limit_validator)
+        self._error_limit_edit.setToolTip(
+            "Error = (R₀ fit − R₀)² + (R₆₀ fit − R₆₀)². 1e-5 means the fitted R₀, R₆₀ "
+            "are off by about 0.003 together. Type e.g. 1e-6 or 0.0001."
+        )
+        self._error_limit_edit.textChanged.connect(self._on_error_limit_changed)
+        limit_row.addWidget(self._error_limit_edit)
+        limit_row.addStretch(1)
+        table_layout.addLayout(limit_row)
+        marks_key = QLabel(
+            f"<span style='color:#{'%02x%02x%02x' % _NK_BAD_COLOR}'>●</span> error above "
+            f"that &nbsp; <span style='color:#{'%02x%02x%02x' % _NK_FLAG_COLOR}'>●</span> "
+            "n₁ or k₁ at the edge of its search range (⚠)"
+        )
+        marks_key.setTextFormat(Qt.TextFormat.RichText)
+        marks_key.setWordWrap(True)
+        table_layout.addWidget(marks_key)
+        self._points_table = QTableWidget(0, len(self._POINT_COLUMNS))
+        self._points_table.setHorizontalHeaderLabels([h for h, _tip in self._POINT_COLUMNS])
+        for column, (_header, tip) in enumerate(self._POINT_COLUMNS):
+            self._points_table.horizontalHeaderItem(column).setToolTip(tip)
+        self._points_table.verticalHeader().setVisible(False)
+        self._points_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._points_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        header = self._points_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self._points_table.setSortingEnabled(True)
+        self._points_table.sortByColumn(1, Qt.SortOrder.AscendingOrder)  # by wavelength
+        table_layout.addWidget(self._points_table, stretch=1)
+        table_layout.addWidget(
+            NdNkWindow._note(
+                "Error = (R₀ fit − R₀)² + (R₆₀ fit − R₆₀)² at that wavelength (one "
+                "number for the n₁, k₁ pair; smaller is better). ⚠ = n₁ or k₁ ended "
+                "at the edge of its search range: widen that range and run those "
+                "wavelengths again. Click a header to sort (e.g. by Error)."
+            )
+        )
+        table_box.setMinimumWidth(330)
+        self._points_live_rows = 0  # rows of the run in progress already in the table
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._plots)
+        splitter.addWidget(table_box)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([1000, 430])
+        right.addWidget(splitter, stretch=1)
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -7519,28 +7661,66 @@ class NkFitDialog(QDialog):
             ("n1_range", lambda v: v > 0, "must be above 0"),
             ("k1_start", lambda v: v >= 0, "must be 0 or more"),
             ("k1_range", lambda v: v > 0, "must be above 0"),
+            ("wl_step", lambda v: v > 0, "must be above 0"),
         )
         for key, ok, text in rules:
             if key in values and not ok(values[key]):
                 problems.append(f"{labels[key]}: {text}")
         grid = self._grid()
-        if grid is not None and "wl_start" in values and "wl_end" in values:
+        if grid is not None and all(k in values for k in ("wl_start", "wl_end", "wl_step")):
             if values["wl_end"] < values["wl_start"]:
                 problems.append("Wavelength end: must not be below the start")
-            elif self._range_indexes(values).size == 0:
-                problems.append(
-                    f"Wavelength range: no interpolated wavelength inside it (the grid "
-                    f"is {grid[0]:g}–{grid[-1]:g} nm)"
-                )
+            elif values["wl_step"] > 0:
+                count = self._step_count(values)
+                if count > self._MAX_RUN_POINTS:
+                    problems.append(
+                        f"Wavelength step: too small ({count} wavelengths; at most "
+                        f"{self._MAX_RUN_POINTS} per run)"
+                    )
+                elif self._run_wavelengths(values).size == 0:
+                    problems.append(
+                        f"Wavelength range: no wavelength inside the interpolated range "
+                        f"({_trim_number(grid[0])}–{_trim_number(grid[-1])} nm)"
+                    )
         return values, problems
 
-    def _range_indexes(self, values: dict[str, float]) -> np.ndarray:
+    _MAX_RUN_POINTS = 100000
+
+    @staticmethod
+    def _step_count(values: dict[str, float]) -> int:
+        span = values["wl_end"] - values["wl_start"]
+        return int(math.floor(span / values["wl_step"] + 1e-9)) + 1
+
+    def _run_wavelengths(self, values: dict[str, float]) -> np.ndarray:
+        """start, start + step, … up to end, inside the interpolated range."""
         grid = self._grid()
-        if grid is None:
-            return np.zeros(0, dtype=int)
-        return np.flatnonzero(
-            (grid >= values["wl_start"] - 1e-9) & (grid <= values["wl_end"] + 1e-9)
-        )
+        if grid is None or values.get("wl_step", 0) <= 0 or values["wl_end"] < values["wl_start"]:
+            return np.zeros(0)
+        count = self._step_count(values)
+        if count > self._MAX_RUN_POINTS:
+            return np.zeros(0)
+        wavelengths = np.round(values["wl_start"] + values["wl_step"] * np.arange(count), 9)
+        inside = (wavelengths >= grid[0] - 1e-9) & (wavelengths <= grid[-1] + 1e-9)
+        return wavelengths[inside]
+
+    def _values_at(self, wavelengths: np.ndarray, array: object) -> np.ndarray:
+        """array (on the interpolated grid) at these wavelengths: the table row
+        itself where a wavelength is on the grid, else linear between rows."""
+        grid = self._grid()
+        values = np.asarray(array, dtype=np.float64)
+        out = np.interp(wavelengths, grid, values)
+        right = np.clip(np.searchsorted(grid, wavelengths), 0, grid.size - 1)
+        for index in (right, np.clip(right - 1, 0, grid.size - 1)):
+            exact = np.abs(grid[index] - wavelengths) <= 1e-9
+            out[exact] = values[index[exact]]
+        return out
+
+    def _off_grid_count(self, wavelengths: np.ndarray) -> int:
+        grid = self._grid()
+        right = np.clip(np.searchsorted(grid, wavelengths), 0, grid.size - 1)
+        left = np.clip(right - 1, 0, grid.size - 1)
+        on = (np.abs(grid[right] - wavelengths) <= 1e-9) | (np.abs(grid[left] - wavelengths) <= 1e-9)
+        return int((~on).sum())
 
     def _needed(self) -> tuple[list[str], dict[str, float]]:
         needed = list(self._owner._requirements("nk_fit"))
@@ -7563,19 +7743,36 @@ class NkFitDialog(QDialog):
             )
         grid = self._grid()
         if grid is not None:
-            for key, value in (("wl_start", grid[0]), ("wl_end", grid[-1])):
+            step = (grid[-1] - grid[0]) / (grid.size - 1) if grid.size > 1 else 0.0
+            defaults = [("wl_start", grid[0]), ("wl_end", grid[-1])]
+            if step > 0:
+                defaults.append(("wl_step", round(step, 9)))  # every grid wavelength
+            for key, value in defaults:
                 if not self._edits[key].text().strip():
                     self._edits[key].blockSignals(True)
-                    self._edits[key].setText(f"{value:g}")
+                    self._edits[key].setText(_trim_number(value))
                     self._edits[key].blockSignals(False)
             values, _problems = self._read_inputs()
-            step = (grid[-1] - grid[0]) / (grid.size - 1) if grid.size > 1 else 0.0
-            if "wl_start" in values and "wl_end" in values:
-                count = self._range_indexes(values).size
+            grid_text = (
+                f"(table: {_trim_number(grid[0])}–{_trim_number(grid[-1])} nm, "
+                f"step {_trim_number(step)} nm)"
+            )
+            if all(k in values for k in ("wl_start", "wl_end", "wl_step")):
+                wavelengths = self._run_wavelengths(values)
+                count = wavelengths.size
+                between = self._off_grid_count(wavelengths) if count else 0
+                extra = (
+                    f"<br>{between} of them between table rows (values interpolated)"
+                    if between else ""
+                )
                 self._wavelengths_label.setText(
-                    f"<span style='color:{ready if count else needs}'>{count} interpolated "
-                    f"wavelengths in this range<br>(grid {grid[0]:g}–{grid[-1]:g} nm, "
-                    f"step {step:g} nm)</span>"
+                    f"<span style='color:{ready if count else needs}'>{count} wavelength"
+                    f"{'s' if count != 1 else ''} to fit, every "
+                    f"{_trim_number(values['wl_step'])} nm{extra}<br>{grid_text}</span>"
+                )
+            else:
+                self._wavelengths_label.setText(
+                    f"<span style='color:{needs}'>Enter start, end and step {grid_text}</span>"
                 )
         else:
             self._wavelengths_label.setText(
@@ -7614,11 +7811,11 @@ class NkFitDialog(QDialog):
             self._owner._show_requirements_popup("Not Ready Yet", needed)
             return
         owner = self._owner
-        indexes = self._range_indexes(values)
-        data = tuple(
-            np.array(np.asarray(array, dtype=np.float64)[indexes])
+        wavelengths = self._run_wavelengths(values)
+        data = (wavelengths.copy(),) + tuple(
+            self._values_at(wavelengths, array)
             for array in (
-                owner.absolute["grid"], owner.absolute["R0"], owner.absolute["R60"],
+                owner.absolute["R0"], owner.absolute["R60"],
                 owner.si_interp["n"], owner.si_interp["k"],
             )
         )
@@ -7627,7 +7824,7 @@ class NkFitDialog(QDialog):
         count = data[0].size
         self._run = {
             "id": run_id, "start": values["wl_start"], "end": values["wl_end"],
-            "d1": values["d1"], "n1_start": values["n1_start"], "n1_range": values["n1_range"],
+            "step": values["wl_step"], "d1": values["d1"], "n1_start": values["n1_start"], "n1_range": values["n1_range"],
             "k1_start": values["k1_start"], "k1_range": values["k1_range"],
             "wavelength": data[0].copy(),
             **{name: np.full(count, np.nan) for name in _NK_RESULT_KEYS},
@@ -7640,6 +7837,7 @@ class NkFitDialog(QDialog):
         self._shown_extra.clear()
         self._redraw_curves()
         color = _NK_SEGMENT_COLORS[(run_id - 1) % len(_NK_SEGMENT_COLORS)]
+        self._run["color"] = color
         name = f"Run {run_id}: {values['wl_start']:g}–{values['wl_end']:g} nm (running)"
         self._live_curves = [
             self._n_plot.plot([], [], pen=pg.mkPen(color, width=2), symbol="o", symbolSize=5,
@@ -7699,7 +7897,12 @@ class NkFitDialog(QDialog):
         for curve, key in zip(self._live_curves, ("n1", "k1")):
             values = run[key][:done]
             ok = np.isfinite(values)
-            curve.setData(wavelengths[ok], values[ok])
+            brushes, sizes = self._point_marks(run, key, ok, run["color"], 5, done)
+            curve.setData(wavelengths[ok], values[ok], symbolBrush=brushes, symbolSize=sizes)
+        self._append_points(
+            [self._point_row(run["id"], run, i) for i in range(self._points_live_rows, done)]
+        )
+        self._points_live_rows = done
         self._progress_bar.setValue(int(round(1000 * done / max(count, 1))))
         seconds = self._elapsed.elapsed() / 1000.0
         left = seconds * (count - done) / done if done else 0.0
@@ -7867,8 +8070,9 @@ class NkFitDialog(QDialog):
             for plot, key, name in ((self._n_plot, "n1", "Stored result"), (self._k_plot, "k1", None)):
                 values = np.asarray(stored[key])
                 ok = np.isfinite(values)
+                brushes, sizes = self._point_marks(stored, key, ok, self._STORED_COLOR, 4)
                 curve = plot.plot(np.asarray(stored["wavelength"])[ok], values[ok], pen=pen,
-                                  symbol="o", symbolSize=4, symbolBrush=pg.mkBrush(*self._STORED_COLOR),
+                                  symbol="o", symbolSize=sizes, symbolBrush=brushes,
                                   symbolPen=None, name=name)
                 curve.setZValue(10 if fixed == "stored" else 0)
                 self._curves.append(curve)
@@ -7881,15 +8085,153 @@ class NkFitDialog(QDialog):
             for plot, key, name in ((self._n_plot, "n1", label), (self._k_plot, "k1", None)):
                 values = np.asarray(segment[key])
                 ok = np.isfinite(values)
+                brushes, sizes = self._point_marks(segment, key, ok, color, 4)
                 curve = plot.plot(np.asarray(segment["wavelength"])[ok], values[ok],
-                                  pen=pg.mkPen(color, width=2), symbol="o", symbolSize=4,
-                                  symbolBrush=pg.mkBrush(*color), symbolPen=None, name=name)
+                                  pen=pg.mkPen(color, width=2), symbol="o", symbolSize=sizes,
+                                  symbolBrush=brushes, symbolPen=None, name=name)
                 curve.setZValue(10 if latest else 0)
                 self._curves.append(curve)
         grid = self._grid()
         if grid is not None:
             self._n_plot.setXRange(float(grid[0]), float(grid[-1]), padding=0.02)
         self._sync_list_checks()
+        self._rebuild_points_table()
+
+    # Point marks --------------------------------------------------------
+
+    def _point_marks(
+        self, source: dict, key: str, ok: np.ndarray, color: tuple, size: int,
+        count: Optional[int] = None,
+    ) -> tuple[list, list]:
+        """Brush and size per drawn point: red where the error is above the
+        limit, yellow where this value (n1 or k1) ended at the edge of its
+        search range, else the run's colour. Marked points are drawn bigger."""
+        count = len(source["wavelength"]) if count is None else count
+        errors = np.asarray(source["error"][:count], dtype=np.float64)[ok]
+        edges = np.asarray(source[f"{key}_edge"][:count], dtype=object)[ok]
+        bad = np.isfinite(errors) & (errors > self._error_limit)
+        flagged = edges != ""
+        if key == "k1":
+            flagged &= ~((edges == "low") & self._k1_at_zero(source, count)[ok])
+        plain, red, yellow = (pg.mkBrush(*c) for c in (color, _NK_BAD_COLOR, _NK_FLAG_COLOR))
+        brushes = [red if b else yellow if f else plain for b, f in zip(bad, flagged)]
+        sizes = [size + 5 if (b or f) else size for b, f in zip(bad, flagged)]
+        return brushes, sizes
+
+    @staticmethod
+    def _k1_at_zero(source: dict, count: int) -> np.ndarray:
+        """Points whose run searched k1 from about 0 (k1 can't go lower there)."""
+        if "k1_start" in source:  # a run
+            starts = np.full(count, float(source["k1_start"]))
+        else:  # the stored result: each point's own run
+            by_run = {r["id"]: float(r["k1_start"]) for r in source.get("runs", [])}
+            starts = np.array(
+                [by_run.get(int(s), np.inf) for s in np.asarray(source["segment"])[:count]],
+                dtype=np.float64,
+            )
+        return starts <= _NK_K1_ZERO_START
+
+    def _on_error_limit_changed(self, text: str) -> None:
+        try:
+            value = float(text.strip())
+        except ValueError:
+            value = float("nan")
+        bad = not (math.isfinite(value) and value > 0)
+        self._error_limit_edit.setProperty("viewInvalid", bad)
+        self._error_limit_edit.style().unpolish(self._error_limit_edit)
+        self._error_limit_edit.style().polish(self._error_limit_edit)
+        if bad:
+            return  # (graph and table keep the last usable limit)
+        self._error_limit = value
+        self._redraw_curves()  # saved runs, stored result and the table
+        if self._run is not None:
+            self._run["dirty"] = True
+            self._redraw_live()
+
+    # Fitted-points table ----------------------------------------------
+
+    @classmethod
+    def _point_row(cls, run_label: object, source: dict, index: int) -> tuple:
+        k_edge = str(source["k1_edge"][index])
+        if k_edge == "low" and cls._k1_at_zero(source, index + 1)[index]:
+            k_edge = ""  # k1 = 0 with a range starting at 0: fine, not a caution
+        return (
+            run_label,
+            float(source["wavelength"][index]),
+            float(source["n1"][index]),
+            float(source["k1"][index]),
+            float(source["error"][index]),
+            str(source["n1_edge"][index]),
+            k_edge,
+        )
+
+    def _rebuild_points_table(self) -> None:
+        """The points of everything on the graph: stored result, shown runs and
+        the run in progress (its points so far)."""
+        rows = []
+        shown = self._shown_keys()
+        stored = self._owner.nk_fit
+        if stored is not None and "stored" in shown:
+            rows += [self._point_row("Stored", stored, i) for i in range(len(stored["wavelength"]))]
+        for segment in self._owner.nk_segments:
+            if segment["id"] in shown:
+                rows += [
+                    self._point_row(segment["id"], segment, i)
+                    for i in range(len(segment["wavelength"]))
+                ]
+        run = self._run
+        self._points_live_rows = 0
+        if run is not None and not run.get("discard"):
+            self._points_live_rows = run["done"]
+            rows += [self._point_row(run["id"], run, i) for i in range(run["done"])]
+        self._points_table.setSortingEnabled(False)
+        self._points_table.setRowCount(0)
+        self._append_points(rows)
+
+    def _append_points(self, rows: list[tuple]) -> None:
+        if not rows:
+            return
+        table = self._points_table
+        table.setSortingEnabled(False)  # (re-sorted once, after adding)
+        first = table.rowCount()
+        table.setRowCount(first + len(rows))
+        warn = QColor(*_NK_FLAG_COLOR)
+        red = QColor(*_NK_BAD_COLOR)
+        limit = self._error_limit
+        for offset, (run_label, wl, n1, k1, error, n_edge, k_edge) in enumerate(rows):
+            row = first + offset
+            ok = math.isfinite(n1)
+            cells = [
+                (str(run_label), 0 if run_label == "Stored" else run_label, ""),
+                (_trim_number(wl), wl, ""),
+                (f"{n1:.6f}" if ok else "N/A", n1, n_edge),
+                (f"{k1:.6f}" if ok else "N/A", k1, k_edge),
+                (f"{error:.3e}" if math.isfinite(error) else "N/A", error, ""),
+            ]
+            for column, (text, key, edge) in enumerate(cells):
+                if edge:
+                    text += " ⚠"
+                item = _SortItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    if column else Qt.AlignmentFlag.AlignCenter
+                )
+                if column == 4 and math.isfinite(error) and error > limit:
+                    item.setForeground(red)
+                    item.setToolTip(
+                        f"Error above the limit ({limit:g}): the fitted R₀, R₆₀ don't "
+                        "match the measured ones well here."
+                    )
+                if edge:
+                    name = "n₁" if column == 2 else "k₁"
+                    item.setForeground(warn)
+                    item.setToolTip(
+                        f"{name} ended at the {'top' if edge == 'high' else 'bottom'} of its "
+                        f"search range here: widen the {name} range and run again."
+                    )
+                table.setItem(row, column, item)
+        table.setSortingEnabled(True)
 
     def _on_finish_clicked(self) -> None:
         segments = list(self._owner.nk_segments)
@@ -7909,7 +8251,7 @@ class NkFitDialog(QDialog):
         merged["d1"] = float(segments[0]["d1"])  # one d1 for all runs (from the Nd fit)
         merged["mode"] = mode
         merged["runs"] = [
-            {key: s[key] for key in ("id", "start", "end", "d1", "n1_start", "n1_range", "k1_start", "k1_range")}
+            {key: s[key] for key in ("id", "start", "end", "step", "d1", "n1_start", "n1_range", "k1_start", "k1_range")}
             for s in segments
         ]
         owner = self._owner
