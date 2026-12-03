@@ -4050,7 +4050,6 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
-    QToolButton,
 )
 from PyQt6.QtCore import QObject as _QObject, QEvent as _QEvent, QPoint as _QPoint  # noqa: E402
 import zipfile as _zipfile  # noqa: E402
@@ -4661,58 +4660,35 @@ _T_PLOT_COLOR = (129, 199, 132)  # green in the app (the Excel chart uses black)
 # instead of grey text under every step.
 # ---------------------------------------------------------------------------
 _INFO_ICON_STYLE = """
-QToolButton#infoIcon {
+QLabel#infoIcon {
     color: #9aa3b2; background-color: #12141a; border: 1px solid #5c6370;
     border-radius: 8px; font-family: Georgia, serif; font-style: italic;
     font-weight: bold; font-size: 11px; padding: 0px;
 }
-QToolButton#infoIcon:hover, QToolButton#infoIcon:checked {
-    color: #e8eaed; border-color: #4fc3f7;
-}
+QLabel#infoIcon:hover { color: #e8eaed; border-color: #4fc3f7; }
 """
-_INFO_POPUP_STYLE = (
-    "QLabel { background-color: #1e2229; color: #e8eaed; border: 1px solid #4fc3f7; "
-    "border-radius: 6px; padding: 8px 10px; }"
-)
 
 
-class _InfoIcon(QToolButton):
-    """A small (i): its text shows as a tooltip on hover, and in a pop-up
-    (closed by clicking anywhere else) when clicked."""
+class _InfoIcon(QLabel):
+    """A small (i) whose text shows as a tooltip while the mouse is over it.
+
+    Hover only: it is a plain label, so clicking it does nothing (an earlier
+    click pop-up grabbed the mouse and could leave the app unresponsive)."""
 
     def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
+        super().__init__("i", parent)
         self.setObjectName("infoIcon")
-        self.setText("i")
         self.setFixedSize(16, 16)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setCursor(Qt.CursorShape.WhatsThisCursor)
         self.setStyleSheet(_INFO_ICON_STYLE)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.info_text = text
-        # Rich text so long tooltips wrap instead of running off the screen.
-        self.setToolTip("<p>" + _xml_escape(text).replace("\n", "<br>") + "</p>")
-        self._popup: Optional[QLabel] = None
-        self.clicked.connect(self.show_popup)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.set_text(text)
 
     def set_text(self, text: str) -> None:
         self.info_text = text
+        # Rich text so long tooltips wrap instead of running off the screen.
         self.setToolTip("<p>" + _xml_escape(text).replace("\n", "<br>") + "</p>")
-
-    def show_popup(self) -> None:
-        popup = QLabel(self.info_text, self, Qt.WindowType.Popup)
-        popup.setStyleSheet(_INFO_POPUP_STYLE)
-        popup.setWordWrap(True)
-        popup.setFixedWidth(380)
-        popup.adjustSize()
-        where = self.mapToGlobal(_QPoint(0, self.height() + 4))
-        screen = self.screen().availableGeometry() if self.screen() else None
-        if screen is not None:  # keep it on the screen
-            where.setX(max(screen.left(), min(where.x(), screen.right() - popup.width())))
-            if where.y() + popup.height() > screen.bottom():
-                where.setY(self.mapToGlobal(_QPoint(0, 0)).y() - popup.height() - 4)
-        popup.move(where)
-        popup.show()
-        self._popup = popup
 
 
 class _CornerPlacer(_QObject):
