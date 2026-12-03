@@ -4730,6 +4730,32 @@ def _title_with_info(title: QLabel, text: str) -> QHBoxLayout:
     return row
 
 
+class _SideLegend(pg.LegendItem):
+    """A legend in its own column beside the plot, so it never covers the
+    curves. Clicking an entry still hides / shows that curve; it can't be
+    dragged out of its column."""
+
+    def mouseDragEvent(self, ev) -> None:  # noqa: N802 (Qt naming)
+        ev.ignore()
+
+
+def _legend_beside(plot_item, host_layout=None, row: int = 2, col: int = 3,
+                   rowspan: int = 1, min_width: int = 120) -> _SideLegend:
+    """Put a legend to the right of plot_item's plot area (or, with
+    host_layout, in that layout's cell) and make plot(name=...) use it."""
+    legend = _SideLegend(brush=pg.mkBrush(26, 29, 35, 230), pen=pg.mkPen(80, 86, 96))
+    # Its own size (not stretched to the plot's height), at the top of its column.
+    legend.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    layout = host_layout if host_layout is not None else plot_item.layout
+    layout.setColumnFixedWidth(col, 12)  # a small gap between the plot and the legend
+    layout.addItem(legend, row, col + 1, rowspan, 1)
+    layout.setAlignment(legend, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+    layout.setColumnMinimumWidth(col + 1, min_width)
+    layout.setColumnStretchFactor(col + 1, 0)
+    plot_item.legend = legend  # curves plotted with a name are listed in it
+    return legend
+
+
 def _show_maximized(window: QWidget) -> None:
     """Open a window maximized (fills the screen it is on, title bar kept).
 
@@ -5234,14 +5260,9 @@ class NdNkWindow(QDialog):
             [[(v / 10, f"{v / 10:.1f}") for v in range(11)], []]
         )
         self._plot_widget.showGrid(x=True, y=True, alpha=0.25)
-        # Legend in the top-right corner, on a solid box so curves behind it
-        # don't make it hard to read. Clicking an entry hides / shows its curve.
-        self._plot_legend = self._plot_widget.addLegend(
-            offset=(-10, 10),
-            brush=pg.mkBrush(26, 29, 35, 230),
-            pen=pg.mkPen(80, 86, 96),
-        )
-        self._plot_legend.setZValue(10)
+        # Legend beside the plot (never over the curves). Clicking an entry
+        # hides / shows its curve.
+        self._plot_legend = _legend_beside(self._plot_widget.getPlotItem(), min_width=170)
         self._plot_widget.setTitle("Absolute reflectance and bare-Si reflectance vs wavelength")
         graph_layout.addLayout(self._build_view_range_row("abs", "Reflectance"))
         graph_layout.addWidget(self._plot_widget, stretch=1)
@@ -5280,10 +5301,7 @@ class NdNkWindow(QDialog):
         item.getAxis("left").setTicks([[(v / 10, f"{v / 10:.1f}") for v in range(11)], []])
         item.showGrid(x=True, y=True, alpha=0.25)
         item.setTitle("Transmittance vs wavelength")
-        self._t_plot_legend = item.addLegend(
-            offset=(-10, 10), brush=pg.mkBrush(26, 29, 35, 230), pen=pg.mkPen(80, 86, 96)
-        )
-        self._t_plot_legend.setZValue(10)
+        self._t_plot_legend = _legend_beside(item, min_width=150)
         layout.addLayout(self._build_view_range_row("t", "Transmittance"))
         layout.addWidget(self._t_plot_widget, stretch=1)
         bar = QHBoxLayout()
@@ -5317,12 +5335,7 @@ class NdNkWindow(QDialog):
         item.setLabel("left", "n₁ and k₁")
         item.showGrid(x=True, y=True, alpha=0.25)
         item.setTitle("n₁ and k₁ vs wavelength")
-        self._nk_plot_legend = item.addLegend(
-            offset=(-10, 10),
-            brush=pg.mkBrush(26, 29, 35, 230),
-            pen=pg.mkPen(80, 86, 96),
-        )
-        self._nk_plot_legend.setZValue(20)
+        self._nk_plot_legend = _legend_beside(item, min_width=80)
         layout.addLayout(self._build_view_range_row("nk", "n₁, k₁"))
         layout.addWidget(self._nk_plot_widget, stretch=1)
         bar = QHBoxLayout()
@@ -7833,10 +7846,15 @@ class NkFitDialog(QDialog):
             plot.showGrid(x=True, y=True, alpha=0.25)
             plot.getAxis("bottom").enableAutoSIPrefix(False)
             plot.getAxis("left").enableAutoSIPrefix(False)
+            # Same left-axis width on both, so a wavelength sits at the same x.
+            plot.getAxis("left").setWidth(64)
         self._k_plot.setLabel("bottom", "Wavelength (nm)")
         self._n_plot.setTitle("n₁ and k₁ vs wavelength (each point drawn as it is calculated)")
-        self._legend = self._n_plot.addLegend(
-            offset=(-10, 10), brush=pg.mkBrush(26, 29, 35, 230), pen=pg.mkPen(80, 86, 96)
+        # Legend in its own column right of both plots (spans the two rows, so
+        # the n1 and k1 plots keep the same width and their x axes line up).
+        self._legend = _legend_beside(
+            self._n_plot, host_layout=self._plots.ci.layout, row=0, col=1, rowspan=2,
+            min_width=200,
         )
         # What the coloured points mean (legend only; nothing is drawn by these).
         for color, text in (
