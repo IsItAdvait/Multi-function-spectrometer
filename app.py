@@ -8621,6 +8621,461 @@ class NkFitDialog(QDialog):
         self.nd_fit_changed()  # d1 box follows the Nd fit (cleared with step 7)
 
 
+
+# ===========================================================================
+# Quick Compare (T): the transmittance of every T sample measured this session
+# ===========================================================================
+# Each new T Sample (captured or imported) is kept, with copies of the T
+# Baseline and T Standard current at that moment; the Quick Compare window
+# shows all of them (the current one too) side by side, worked out with fixed
+# settings that can't be changed.
+_QC_WINDOW = 5  # moving-average window (points)
+_QC_METHOD = "Linear"
+_QC_GRID = np.arange(350.0, 1000.0 + 1e-9, 50.0)  # 350, 400 ... 1000 nm (14)
+_QC_SETTINGS_TEXT = (
+    f"Fixed settings: {_QC_WINDOW}-point moving average · T = (Sample − Baseline) / "
+    f"(Standard − Baseline) · linear interpolation, {_QC_GRID[0]:g}–{_QC_GRID[-1]:g} nm "
+    f"every {_QC_GRID[1] - _QC_GRID[0]:g} nm"
+)
+# Sample colours: in the app (dark background) and in Excel (white page).
+_QC_APP_COLORS = (
+    (79, 195, 247), (255, 183, 77), (129, 199, 132), (229, 115, 115), (186, 104, 200),
+    (255, 213, 79), (77, 182, 172), (240, 98, 146), (144, 164, 174), (161, 136, 127),
+)
+_QC_XLSX_COLORS = (
+    "000000", "FF0000", "0070C0", "00B050", "FF8C00",
+    "7030A0", "00B0F0", "C00000", "808080", "8B4513",
+)
+from PyQt6.QtCore import QPointF as _QPointF, QRectF as _QRectF  # noqa: E402
+from PyQt6.QtGui import (  # noqa: E402
+    QKeySequence as _QKeySequence, QPainter as _QPainter, QPainterPath as _QPainterPath,
+    QPen as _QPen, QPolygonF as _QPolygonF, QShortcut as _QShortcut,
+)
+_QC_PANEL_STYLE = """
+QLabel#qcTitle { color: #e8eaed; font-size: 14px; font-weight: 600; }
+QLabel#qcSamplesTitle { color: #e8eaed; font-weight: 600; }
+QLabel#qcSettings { color: #9aa3b2; }
+QPushButton#qcCloseBtn {
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    color: #c5cad4; font-size: 14px; padding: 0;
+}
+QPushButton#qcCloseBtn:hover { background-color: #2a2f38; border-color: #3d4450; color: #ffffff; }
+QListWidget#qcSamplesList { background-color: #12141a; border: 1px solid #3d4450; border-radius: 6px; }
+"""
+_QUICK_COMPARE_BTN_STYLE = """
+QPushButton#quickCompareBtn {
+    background-color: #14262b; color: #7fdbe6; border: 1px solid #2aa3b5;
+    border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600;
+}
+QPushButton#quickCompareBtn:hover { background-color: #1b3439; border-color: #4fc3f7; }
+QPushButton#quickCompareBtn[qcOpen="true"] {
+    background-color: #1f4a52; color: #ffffff; border-color: #4fc3f7;
+}
+"""
+
+
+def _qc_transmittance(entry: dict) -> Optional[np.ndarray]:
+    """T on _QC_GRID for one stored sample (None if it can't be worked out).
+
+    The same steps and functions as the Post Process window's T steps 2-4
+    (moving average, ratio, interpolation), with the fixed settings.
+    """
+    if "t" in entry:
+        return entry["t"]
+    result = None
+    traces = [entry.get(k) for k in ("sample", "baseline", "standard")]
+    axis = entry.get("axis")
+    if all(x is not None for x in traces) and axis is not None:
+        axis = np.asarray(axis, dtype=np.float64)
+        if all(np.asarray(x).shape == axis.shape for x in traces):
+            sample, baseline, standard = (
+                _moving_average_centered(np.asarray(x, dtype=np.float64), _QC_WINDOW)
+                for x in traces
+            )
+            ratio = _reflectance_ratio(sample, baseline, standard)
+            try:
+                result = np.array(
+                    _interpolate_reflectance_series(axis, ratio, _QC_GRID, _QC_METHOD),
+                    dtype=np.float64,
+                )
+            except ValueError:
+                result = None
+            if result is not None:  # no values outside the measured wavelengths
+                outside = (_QC_GRID < np.nanmin(axis) - 1e-9) | (_QC_GRID > np.nanmax(axis) + 1e-9)
+                result[outside] = np.nan
+    entry["t"] = result
+    return result
+
+
+class QuickComparePanel(QFrame):
+    """Drop-down panel under the Quick Compare (T) button, over the main
+    window's plot: samples list (tick to show, Delete, Clear, Export) | T
+    table | T graph. A child widget of the main window (not a separate pop-up
+    window), so the rest of the main window stays usable while it is open."""
+
+    _CARET = 10  # height of the little arrow pointing up at the button
+
+    def __init__(self, main: "SpectrometerAppWithNdNk") -> None:
+        super().__init__(main)
+        self._main = main
+        self._caret_x = 0
+        self.setObjectName("quickComparePanel")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setStyleSheet(
+            _ND_NK_STYLE
+            + _NK_RUNS_LIST_STYLE.replace("nkRunsList", "qcSamplesList")
+            + _QC_PANEL_STYLE
+        )
+        self._signature: Optional[tuple] = None
+        self.hide()
+
+        title = QLabel("Quick Compare (T)")
+        title.setObjectName("qcTitle")
+        header = _title_with_info(
+            title,
+            "Every new T Sample you capture (or import) is kept here, with the T "
+            "Baseline and T Standard of that moment, until the app closes or you "
+            "press Clear List. The current T Sample is included too.\n\n"
+            + _QC_SETTINGS_TEXT + " (fixed, separate from the Post Process window).\n\n"
+            "Untick a sample to hide it from the table and the graph; Export saves "
+            "what is shown. The sample names are in the same colours as their curves.",
+        )
+        settings = QLabel(
+            f"{_QC_WINDOW}-point average · linear · {_QC_GRID[0]:g}–{_QC_GRID[-1]:g} nm "
+            f"every {_QC_GRID[1] - _QC_GRID[0]:g} nm (fixed)"
+        )
+        settings.setObjectName("qcSettings")
+        settings.setContentsMargins(8, 0, 0, 0)
+        header.insertWidget(header.count() - 1, settings)  # before the stretch
+        close_btn = QPushButton("✕")
+        close_btn.setObjectName("qcCloseBtn")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setToolTip("Close (Esc)")
+        close_btn.setFixedSize(28, 26)
+        close_btn.clicked.connect(self.hide)
+        header.addWidget(close_btn)
+        _QShortcut(_QKeySequence(Qt.Key.Key_Escape), self, self.hide).setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+
+        # Left: samples
+        samples = QWidget()
+        samples.setFixedWidth(220)
+        samples_layout = QVBoxLayout(samples)
+        samples_layout.setContentsMargins(0, 0, 0, 0)
+        samples_layout.setSpacing(6)
+        samples_title = QLabel("Samples")
+        samples_title.setObjectName("qcSamplesTitle")
+        samples_layout.addWidget(samples_title)
+        self._list = QListWidget()
+        self._list.setObjectName("qcSamplesList")
+        self._list.setWordWrap(True)
+        self._list.itemChanged.connect(self._on_item_changed)
+        samples_layout.addWidget(self._list, stretch=1)
+        self._list_note = QLabel("")
+        self._list_note.setObjectName("qcSettings")
+        self._list_note.setWordWrap(True)
+        samples_layout.addWidget(self._list_note)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self._delete_btn = QPushButton("Delete")
+        self._delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._delete_btn.setToolTip("Remove the selected sample from the list.")
+        self._delete_btn.clicked.connect(self._on_delete)
+        row.addWidget(self._delete_btn)
+        self._clear_btn = QPushButton("Clear List")
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.setToolTip("Remove every sample and start a new set (Sample 1 next).")
+        self._clear_btn.clicked.connect(self._on_clear)
+        row.addWidget(self._clear_btn)
+        samples_layout.addLayout(row)
+        self._export_btn = QPushButton("Export to Excel")
+        self._export_btn.setObjectName("accentBtn")
+        self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._export_btn.setToolTip("Save the shown samples: table, chart and settings (.xlsx).")
+        self._export_btn.clicked.connect(self._on_export)
+        samples_layout.addWidget(self._export_btn)
+
+        # Middle: T values at the fixed wavelengths
+        self._table = QTableWidget(len(_QC_GRID), 1)
+        self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setDefaultSectionSize(24)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+
+        # Right: the graph (the samples list doubles as its legend: same colours)
+        self._plot = pg.PlotWidget()
+        item = self._plot.getPlotItem()
+        for axis in ("left", "bottom"):
+            item.getAxis(axis).enableAutoSIPrefix(False)
+        item.setLabel("bottom", "Wavelength (nm)")
+        item.setLabel("left", "Transmittance")
+        item.getAxis("left").setTicks([[(v / 10, f"{v / 10:.1f}") for v in range(11)], []])
+        item.getAxis("bottom").setTicks([[(float(w), f"{w:g}") for w in _QC_GRID], []])
+        item.showGrid(x=True, y=True, alpha=0.25)
+        item.setTitle("Transmittance vs wavelength", size="10pt")
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._table)
+        splitter.addWidget(self._plot)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([380, 600])
+        self._splitter = splitter
+        self._table_columns = 0
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        body.addWidget(samples)
+        body.addWidget(splitter, stretch=1)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10 + self._CARET, 14, 14)
+        root.setSpacing(8)
+        root.addLayout(header)
+        root.addLayout(body, stretch=1)
+        self.refresh(force=True)
+
+    # -- look -----------------------------------------------------------
+    def set_caret(self, x: int) -> None:
+        """Point the arrow at x (panel coordinates): the button's centre."""
+        self._caret_x = max(24, min(self.width() - 24, x))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = _QPainter(self)
+        painter.setRenderHint(_QPainter.RenderHint.Antialiasing)
+        caret = self._CARET
+        outline = _QPainterPath()
+        outline.addRoundedRect(_QRectF(0.5, caret + 0.5, self.width() - 1.0, self.height() - caret - 1.0), 10, 10)
+        arrow = _QPainterPath()
+        arrow.addPolygon(_QPolygonF([
+            _QPointF(self._caret_x - caret, caret + 1.0),
+            _QPointF(self._caret_x, 0.5),
+            _QPointF(self._caret_x + caret, caret + 1.0),
+        ]))
+        outline = outline.united(arrow)
+        painter.fillPath(outline, QColor(18, 20, 26))  # the main window's background (#12141a)
+        painter.setPen(_QPen(QColor(42, 163, 181), 1.2))
+        painter.drawPath(outline)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._main._qc_mark_button(False)
+
+    # -- data -----------------------------------------------------------
+    def _entries(self) -> list[dict]:
+        return self._main.qc_samples()
+
+    def _shown(self) -> list[dict]:
+        return [e for e in self._entries() if e["shown"]]
+
+    def refresh(self, force: bool = False) -> None:
+        """Rebuild the list, table and graph when the samples changed."""
+        entries = self._entries()
+        signature = self._make_signature(entries)
+        if not force and signature == self._signature:
+            return
+        self._signature = signature
+        self._fill_list(entries)
+        self._fill_table()
+        self._fill_graph()
+
+    def _make_signature(self, entries: list[dict]) -> tuple:
+        return tuple(
+            (e["id"], e["shown"], e["baseline"] is not None, e["standard"] is not None,
+             self._main.qc_is_current(e))
+            for e in entries
+        )
+
+    def _fill_list(self, entries: list[dict]) -> None:
+        self._list.blockSignals(True)
+        selected = self._list.currentItem().data(Qt.ItemDataRole.UserRole) if self._list.currentItem() else None
+        self._list.clear()
+        for entry in entries:
+            text = entry["name"]
+            if self._main.qc_is_current(entry):
+                text += "  · current"
+            if _qc_transmittance(entry) is None:
+                missing = [n for n, k in (("Baseline", "baseline"), ("Standard", "standard")) if entry[k] is None]
+                text += "  · needs T " + " and ".join(missing) if missing else "  · can't be worked out"
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, entry["id"])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if entry["shown"] else Qt.CheckState.Unchecked)
+            color = _QC_APP_COLORS[(entry["id"] - 1) % len(_QC_APP_COLORS)]
+            item.setForeground(QColor(*color))
+            self._list.addItem(item)
+            if entry["id"] == selected:
+                self._list.setCurrentItem(item)
+        self._list.blockSignals(False)
+        count = len(entries)
+        self._list_note.setText(
+            "No T samples yet: capture a T Sample (with its Baseline and Standard)."
+            if not count
+            else f"{count} sample{'s' if count != 1 else ''}; tick to show in the table and graph."
+        )
+
+    def _fill_table(self) -> None:
+        shown = [(e, _qc_transmittance(e)) for e in self._shown()]
+        table = self._table
+        table.clear()
+        table.setColumnCount(1 + len(shown))
+        table.setRowCount(len(_QC_GRID))
+        # "Sample 1" over "(18:03)": narrower columns, more samples fit
+        table.setHorizontalHeaderLabels(
+            ["λ (nm)"] + [e["name"].replace(" (", "\n(", 1) for e, _t in shown]
+        )
+        for row, wl in enumerate(_QC_GRID):
+            cell = QTableWidgetItem(_trim_number(wl))
+            cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(row, 0, cell)
+            for column, (entry, values) in enumerate(shown, start=1):
+                value = None if values is None else values[row]
+                text = f"{value:.6f}" if value is not None and math.isfinite(value) else "N/A"
+                cell = QTableWidgetItem(text)
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(row, column, cell)
+        if table.columnCount() != self._table_columns:  # (keeps a splitter the user dragged)
+            self._table_columns = table.columnCount()
+            self._fit_table_width()
+
+    def _fit_table_width(self) -> None:
+        """Give the table the width its columns need (at most 60 % of the
+        table + graph area); the graph takes the rest."""
+        table = self._table
+        table.resizeColumnsToContents()
+        needed = table.horizontalHeader().length() + 2 * table.frameWidth() + 4
+        if table.verticalScrollBar().isVisible():
+            needed += table.verticalScrollBar().width()
+        total = self._splitter.width()
+        if total <= 100:
+            return  # not laid out yet: done again when the window is shown
+        width = max(200, min(needed, int(total * 0.6)))
+        self._splitter.setSizes([width, total - width - self._splitter.handleWidth()])
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._main._qc_mark_button(True)
+        QTimer.singleShot(0, self._fit_table_width)
+
+    def _fill_graph(self) -> None:
+        item = self._plot.getPlotItem()
+        item.clear()
+        for entry in self._shown():
+            values = _qc_transmittance(entry)
+            if values is None:
+                continue
+            color = _QC_APP_COLORS[(entry["id"] - 1) % len(_QC_APP_COLORS)]
+            self._plot.plot(
+                _QC_GRID, values, pen=pg.mkPen(color, width=2), symbol="o", symbolSize=6,
+                symbolBrush=pg.mkBrush(*color), symbolPen=None, name=entry["name"],
+                connect="finite",
+            )
+        view = item.vb
+        view.enableAutoRange(enable=False)
+        view.setXRange(float(_QC_GRID[0]), float(_QC_GRID[-1]), padding=0.04)
+        view.setYRange(0.0, 1.0, padding=0.02)
+
+    # -- actions --------------------------------------------------------
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        entry_id = item.data(Qt.ItemDataRole.UserRole)
+        for entry in self._entries():
+            if entry["id"] == entry_id:
+                entry["shown"] = item.checkState() == Qt.CheckState.Checked
+        # (the list already shows the tick: only the table and graph change)
+        self._fill_table()
+        self._fill_graph()
+        self._signature = self._make_signature(self._entries())
+
+    def _on_delete(self) -> None:
+        item = self._list.currentItem()
+        if item is None:
+            QMessageBox.information(self, "Delete Sample", "Select a sample in the list first.")
+            return
+        entry_id = item.data(Qt.ItemDataRole.UserRole)
+        name = next((e["name"] for e in self._entries() if e["id"] == entry_id), "this sample")
+        answer = QMessageBox.question(self, "Delete Sample", f"Remove {name} from Quick Compare?")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._main.qc_delete(entry_id)
+
+    def _on_clear(self) -> None:
+        if not self._entries():
+            return
+        answer = QMessageBox.question(
+            self, "Clear List",
+            "Remove every sample from Quick Compare and start a new set?",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._main.qc_clear()
+
+    def _on_export(self) -> None:
+        shown = [(e, _qc_transmittance(e)) for e in self._shown()]
+        shown = [(e, v) for e, v in shown if v is not None]
+        if not shown:
+            QMessageBox.information(
+                self, "Nothing to Export",
+                "There is no shown sample with a transmittance to export yet.",
+            )
+            return
+        default_name = f"quick_compare_T_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        path_str, _selected = QFileDialog.getSaveFileName(
+            self, "Export Quick Compare", str(Path.home() / default_name),
+            "Excel Workbook (*.xlsx)",
+        )
+        if not path_str:
+            return
+        path = Path(path_str)
+        if path.suffix.lower() != ".xlsx":
+            path = path.with_suffix(".xlsx")
+        columns = [("Wavelength (nm)", _QC_GRID.copy())] + [
+            (f"{entry['name']} T", values) for entry, values in shown
+        ]
+        chart = {
+            "title": "Transmittance vs wavelength (Quick Compare)",
+            "x_title": "Wavelength (nm)",
+            "y_title": "Transmittance",
+            "x_min": float(_QC_GRID[0]),
+            "x_max": float(_QC_GRID[-1]),
+            "y_min": 0.0,
+            "y_max": 1.0,
+            "plot_border": "000000",
+            "chart_border": "000000",
+            "note": "Drawn from the Data sheet: the same samples as the Quick Compare window.",
+            "series": [
+                {
+                    "name": entry["name"],
+                    "color": _QC_XLSX_COLORS[(entry["id"] - 1) % len(_QC_XLSX_COLORS)],
+                    "dashed": False, "marker": True,
+                    "x_column": 0, "y_column": column, "length": int(_QC_GRID.size),
+                }
+                for column, (entry, _values) in enumerate(shown, start=1)
+            ],
+        }
+        info = [
+            ("Quick Compare (transmittance)", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), True),
+            ("Moving-average window (points)", _QC_WINDOW, False),
+            ("Transmittance", "(Sample − Baseline) / (Standard − Baseline)", False),
+            ("Interpolation", f"linear, {_QC_GRID[0]:g}–{_QC_GRID[-1]:g} nm every {_QC_GRID[1] - _QC_GRID[0]:g} nm", False),
+            ("", "", False),
+            ("Samples", "", True),
+        ] + [
+            (entry["name"], f"T Sample captured {entry['time']:%Y-%m-%d %H:%M:%S}", False)
+            for entry, _values in shown
+        ]
+        try:
+            _write_results_workbook(path, columns, [("Quick Compare Chart", chart)], info)
+        except OSError as exc:
+            QMessageBox.critical(self, "Export Failed", str(exc))
+            return
+        QMessageBox.information(
+            self, "Export Complete",
+            f"Saved to:\n{path}\n\nSheets: Data (T at each wavelength), Quick Compare "
+            "Chart, Settings and fits.",
+        )
+
+
 class SpectrometerAppWithNdNk(SpectrometerApp):
     """Main window with two additions (nothing in the original code changes):
 
@@ -8704,6 +9159,19 @@ class SpectrometerAppWithNdNk(SpectrometerApp):
         top.addWidget(capture)
         top.addWidget(self._geometry_hint)
         top.addStretch(1)
+        # Quick Compare (T), top right: every T sample measured this session.
+        self._quick_compare_btn = QPushButton("Quick Compare (T)")
+        self._quick_compare_btn.setObjectName("quickCompareBtn")
+        self._quick_compare_btn.setStyleSheet(_QUICK_COMPARE_BTN_STYLE)
+        self._quick_compare_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quick_compare_btn.setToolTip(
+            "Compare the transmittance of the T samples measured this session: each "
+            "new T Sample capture keeps the previous one. " + _QC_SETTINGS_TEXT + "."
+        )
+        self._quick_compare_btn.clicked.connect(self._open_quick_compare)
+        # (bottom of the row: its drop-down panel then opens over the plot
+        # only, leaving the capture buttons uncovered)
+        top.addWidget(self._quick_compare_btn, 0, Qt.AlignmentFlag.AlignBottom)
         root.insertLayout(0, top)
 
     def _build_controls_row(self) -> QHBoxLayout:
@@ -8727,6 +9195,116 @@ class SpectrometerAppWithNdNk(SpectrometerApp):
             self._nd_nk_window = NdNkWindow(self)
         _show_maximized(self._nd_nk_window)
 
+    # -- Quick Compare (T) ------------------------------------------------
+    _quick_compare_panel: Optional[QuickComparePanel] = None
+
+    def qc_samples(self) -> list[dict]:
+        if not hasattr(self, "_qc_list"):
+            self._qc_list: list[dict] = []
+            self._qc_counter = 0
+            self._qc_last_seen = None  # the T Sample array last seen
+        return self._qc_list
+
+    def qc_is_current(self, entry: dict) -> bool:
+        """The main window's T Sample is this entry's sample."""
+        current = self.spectra_data.get("T", {}).get(CaptureMode.SAMPLE.value)
+        return current is not None and entry["sample"] is current
+
+    def _qc_track(self) -> None:
+        """After every capture / import / reset: a new T Sample starts a new
+        entry (keeping copies of the T Baseline and T Standard of that moment)."""
+        entries = self.qc_samples()
+        t_data = self.spectra_data.get("T", {})
+        sample = t_data.get(CaptureMode.SAMPLE.value)
+        baseline = t_data.get(CaptureMode.BASELINE.value)
+        standard = t_data.get(CaptureMode.STANDARD.value)
+        if sample is not None and sample is not self._qc_last_seen:
+            self._qc_counter += 1
+            now = datetime.now()
+            entries.append(
+                {
+                    "id": self._qc_counter,
+                    "name": f"Sample {self._qc_counter} ({now:%H:%M})",
+                    "time": now,
+                    "axis": self._wavelengths,
+                    "sample": sample,
+                    "baseline": baseline,
+                    "standard": standard,
+                    "shown": True,
+                }
+            )
+        self._qc_last_seen = sample
+        # A Sample captured before its Baseline / Standard: take them once.
+        for entry in entries:
+            if self.qc_is_current(entry):
+                for key, value in (("baseline", baseline), ("standard", standard)):
+                    if entry[key] is None and value is not None:
+                        entry[key] = value
+                        entry.pop("t", None)  # work it out again
+        self._qc_update()
+
+    def _qc_update(self) -> None:
+        count = len(self.qc_samples())
+        if hasattr(self, "_quick_compare_btn"):
+            self._quick_compare_btn.setText(
+                f"Quick Compare (T) · {count}" if count else "Quick Compare (T)"
+            )
+        if self._quick_compare_panel is not None and self._quick_compare_panel.isVisible():
+            self._quick_compare_panel.refresh()
+
+    def qc_delete(self, entry_id: int) -> None:
+        self._qc_list[:] = [e for e in self.qc_samples() if e["id"] != entry_id]
+        self._qc_update()
+
+    def qc_clear(self) -> None:
+        self.qc_samples().clear()
+        self._qc_counter = 0
+        self._qc_update()
+
+    def _open_quick_compare(self) -> None:
+        """The button opens the panel under it, or closes it if it is open."""
+        panel = self._quick_compare_panel
+        if panel is not None and panel.isVisible():
+            panel.hide()
+            return
+        if panel is None:
+            panel = self._quick_compare_panel = QuickComparePanel(self)
+        else:
+            panel.refresh(force=True)
+        panel.show()
+        self._qc_place_panel()
+        panel.setFocus()
+
+    def _qc_place_panel(self) -> None:
+        """Just under the button, right edges lined up, over the plot (never
+        lower than the plot, so the bottom row of buttons stays visible)."""
+        panel = self._quick_compare_panel
+        if panel is None or not panel.isVisible():
+            return
+        button = self._quick_compare_btn
+        button_left = button.mapTo(self, _QPoint(0, 0)).x()
+        button_right = button_left + button.width()
+        top = button.mapTo(self, _QPoint(0, button.height())).y() + 2
+        margin = 12
+        width = max(600, min(1120, self.width() - 2 * margin))
+        plot_bottom = self._plot.mapTo(self, _QPoint(0, self._plot.height())).y()
+        height = max(380, min(640, plot_bottom - top - 4))
+        left = max(margin, button_right - width)
+        panel.setGeometry(left, top, width, height)
+        panel.set_caret(button_left + button.width() // 2 - left)
+        panel.raise_()
+
+    def _qc_mark_button(self, is_open: bool) -> None:
+        button = getattr(self, "_quick_compare_btn", None)
+        if button is not None and button.property("qcOpen") != is_open:
+            button.setProperty("qcOpen", is_open)
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._qc_place_panel)  # after the layout moved the button
+
     def _refresh_status(self) -> None:
         super()._refresh_status()
         # The original enables Post Process only when the selected mode has a
@@ -8736,6 +9314,7 @@ class SpectrometerAppWithNdNk(SpectrometerApp):
         # and reset, so this keeps the Post Process window in step with the data.
         if self._nd_nk_window is not None:
             self._nd_nk_window.sync_measurements()
+        self._qc_track()  # Quick Compare (T): keep every T sample measured
 
 
 # ===========================================================================
