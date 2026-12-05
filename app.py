@@ -4161,6 +4161,18 @@ QPushButton#accentBtn:disabled {
     color: #5c6370;
     border: 1px solid #2a2f3a;
 }
+QPushButton#ppCloseBtn {
+    background-color: #123e4f;
+    border: 2px solid #00bcd4;
+    border-radius: 8px;
+    color: #e8fbff;
+    font-size: 16px;
+    font-weight: 700;
+    padding: 8px 28px;
+    min-height: 26px;  /* + padding + border = 46 px tall */
+}
+QPushButton#ppCloseBtn:hover { background-color: #16566c; }
+QPushButton#ppCloseBtn:pressed { background-color: #0b3f4a; }
 QSpinBox, QComboBox, QLineEdit {
     background-color: #1e2229;
     border: 1px solid #3d4450;
@@ -4835,12 +4847,14 @@ class NdNkWindow(QDialog):
         self._summary.setWordWrap(True)
         header.addWidget(self._summary, stretch=1)
         close_btn = QPushButton("Close")
-        close_btn.setObjectName("accentBtn")
+        close_btn.setObjectName("ppCloseBtn")  # larger than the other buttons
         close_btn.setAutoDefault(False)
         close_btn.setDefault(False)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setMinimumSize(150, 46)
         close_btn.clicked.connect(self.close)
-        header.addWidget(close_btn)
+        self._close_btn = close_btn
+        header.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(header)
 
         body = QHBoxLayout()
@@ -9732,6 +9746,99 @@ PostProcessDialog._import_measurement_csv = _with_excel_in_file_chooser(
 
 # ===========================================================================
 # END OF ADDED FEATURE: Excel import
+# ===========================================================================
+
+
+# ===========================================================================
+# ADDED FEATURE: Remember the last folder
+# ===========================================================================
+# Every Open / Save dialog starts in the folder of the last file opened,
+# imported, exported or saved (instead of the home folder), keeping the
+# suggested file name, so several files can be imported from / exported to
+# the same folder easily. The folder is also remembered for the next start of
+# the app (QSettings); if it no longer exists (e.g. a USB drive was removed)
+# the dialogs start in the home folder as before.
+# No dialog is edited: QFileDialog's static helpers are wrapped once, here.
+# To remove this feature, delete this block.
+from PyQt6.QtCore import QSettings as _QSettings  # noqa: E402
+
+_LAST_FOLDER_KEY = "last_folder"
+_last_folder_cache: list[Optional[str]] = []  # [] = not read from settings yet
+
+
+def _folder_settings() -> _QSettings:
+    return _QSettings("Multi-Function Optical Analyzer", "OpticalAnalyzer")
+
+
+def _last_folder() -> Optional[Path]:
+    if not _last_folder_cache:
+        try:
+            value = _folder_settings().value(_LAST_FOLDER_KEY, "", type=str)
+        except Exception:  # settings unreadable: remember for this run only
+            value = ""
+        _last_folder_cache.append(value or None)
+    value = _last_folder_cache[0]
+    if value and Path(value).is_dir():
+        return Path(value)
+    return None
+
+
+def _remember_folder(chosen: object) -> None:
+    if isinstance(chosen, (list, tuple)):  # getOpenFileNames: a list
+        chosen = chosen[0] if chosen else ""
+    if not chosen or not isinstance(chosen, str):
+        return  # cancelled: keep the folder we had
+    folder = Path(chosen).parent
+    if not folder.is_dir():
+        return
+    _last_folder_cache[:] = [str(folder)]
+    try:
+        _folder_settings().setValue(_LAST_FOLDER_KEY, str(folder))
+    except Exception:
+        pass
+
+
+def _start_in_last_folder(location: object) -> object:
+    """The home folder, or a suggested file name in it, moves to the last
+    folder used; any other starting place is left as it is."""
+    last = _last_folder()
+    if last is None or not isinstance(location, str):
+        return location
+    home = Path.home()
+    given = Path(location) if location else home
+    if given == home:
+        return str(last)
+    if given.parent == home and not given.is_dir():
+        return str(last / given.name)  # keep the suggested file name
+    return location
+
+
+def _remembering_last_folder(dialog_function: Callable[..., object]) -> Callable[..., object]:
+    def wrapper(*args: object, **kwargs: object) -> object:
+        args_list = list(args)
+        if len(args_list) >= 3:  # (parent, caption, directory, ...)
+            args_list[2] = _start_in_last_folder(args_list[2])
+        elif "directory" in kwargs:
+            kwargs["directory"] = _start_in_last_folder(kwargs["directory"])
+        result = dialog_function(*args_list, **kwargs)
+        try:
+            _remember_folder(result[0])
+        except (TypeError, IndexError):
+            pass
+        return result
+
+    wrapper.remembers_last_folder = True  # type: ignore[attr-defined]
+    wrapper.__name__ = getattr(dialog_function, "__name__", "dialog")
+    return wrapper
+
+
+for _dialog_name in ("getOpenFileName", "getOpenFileNames", "getSaveFileName"):
+    _dialog_function = getattr(QFileDialog, _dialog_name)
+    if not getattr(_dialog_function, "remembers_last_folder", False):
+        setattr(QFileDialog, _dialog_name, _remembering_last_folder(_dialog_function))
+
+# ===========================================================================
+# END OF ADDED FEATURE: Remember the last folder
 # ===========================================================================
 
 
