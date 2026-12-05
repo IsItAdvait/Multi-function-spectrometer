@@ -8651,6 +8651,7 @@ from PyQt6.QtGui import (  # noqa: E402
     QKeySequence as _QKeySequence, QPainter as _QPainter, QPainterPath as _QPainterPath,
     QPen as _QPen, QPolygonF as _QPolygonF, QShortcut as _QShortcut,
 )
+_QC_MIN_GRAPH_WIDTH = 460  # px the panel's graph always keeps
 _QC_PANEL_STYLE = """
 QLabel#qcTitle { color: #e8eaed; font-size: 14px; font-weight: 600; }
 QLabel#qcSamplesTitle { color: #e8eaed; font-weight: 600; }
@@ -8664,8 +8665,8 @@ QListWidget#qcSamplesList { background-color: #12141a; border: 1px solid #3d4450
 """
 _QUICK_COMPARE_BTN_STYLE = """
 QPushButton#quickCompareBtn {
-    background-color: #14262b; color: #7fdbe6; border: 1px solid #2aa3b5;
-    border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600;
+    background-color: #14262b; color: #7fdbe6; border: 2px solid #2aa3b5;
+    border-radius: 8px; padding: 8px 22px; font-size: 18px; font-weight: 700;
 }
 QPushButton#quickCompareBtn:hover { background-color: #1b3439; border-color: #4fc3f7; }
 QPushButton#quickCompareBtn[qcOpen="true"] {
@@ -8811,7 +8812,9 @@ class QuickComparePanel(QFrame):
         item.setLabel("bottom", "Wavelength (nm)")
         item.setLabel("left", "Transmittance")
         item.getAxis("left").setTicks([[(v / 10, f"{v / 10:.1f}") for v in range(11)], []])
-        item.getAxis("bottom").setTicks([[(float(w), f"{w:g}") for w in _QC_GRID], []])
+        self._x_tick_step = 0.0
+        self._update_x_ticks()
+        item.vb.sigResized.connect(self._update_x_ticks)
         item.showGrid(x=True, y=True, alpha=0.25)
         item.setTitle("Transmittance vs wavelength", size="10pt")
 
@@ -8938,21 +8941,45 @@ class QuickComparePanel(QFrame):
                 table.setItem(row, column, cell)
         if table.columnCount() != self._table_columns:  # (keeps a splitter the user dragged)
             self._table_columns = table.columnCount()
-            self._fit_table_width()
+            self._main._qc_place_panel()  # more samples: the panel may grow wider
+            QTimer.singleShot(0, self._fit_table_width)
 
-    def _fit_table_width(self) -> None:
-        """Give the table the width its columns need (at most 60 % of the
-        table + graph area); the graph takes the rest."""
+    def _table_needed_width(self) -> int:
         table = self._table
         table.resizeColumnsToContents()
         needed = table.horizontalHeader().length() + 2 * table.frameWidth() + 4
         if table.verticalScrollBar().isVisible():
             needed += table.verticalScrollBar().width()
+        return needed
+
+    def preferred_width(self) -> int:
+        """Samples column + the whole table + a graph of _QC_MIN_GRAPH_WIDTH."""
+        margins = self.layout().contentsMargins()
+        return (
+            margins.left() + margins.right() + 220 + 12 + self._splitter.handleWidth()
+            + self._table_needed_width() + _QC_MIN_GRAPH_WIDTH
+        )
+
+    def _fit_table_width(self) -> None:
+        """Give the table the width its columns need, as long as the graph
+        keeps _QC_MIN_GRAPH_WIDTH (the table then scrolls sideways)."""
+        needed = self._table_needed_width()
         total = self._splitter.width()
         if total <= 100:
             return  # not laid out yet: done again when the window is shown
-        width = max(200, min(needed, int(total * 0.6)))
+        width = max(200, min(needed, total - _QC_MIN_GRAPH_WIDTH))
         self._splitter.setSizes([width, total - width - self._splitter.handleWidth()])
+
+    def _update_x_ticks(self, *_args) -> None:
+        """Label every 50 nm when there is room, else every 100 nm."""
+        span_px = self._plot.getPlotItem().vb.width()
+        px_per_50 = span_px * 50.0 / ((_QC_GRID[-1] - _QC_GRID[0]) * 1.08) if span_px > 0 else 0.0
+        step = 50.0 if px_per_50 >= 44 else 100.0
+        if step == self._x_tick_step:
+            return
+        self._x_tick_step = step
+        ticks = [w for w in _QC_GRID if step == 50.0 or w % 100 == 0]
+        self._plot.getPlotItem().getAxis("bottom").setTicks([[(float(w), f"{w:g}") for w in ticks], []])
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -9169,6 +9196,17 @@ class SpectrometerAppWithNdNk(SpectrometerApp):
             "new T Sample capture keeps the previous one. " + _QC_SETTINGS_TEXT + "."
         )
         self._quick_compare_btn.clicked.connect(self._open_quick_compare)
+        # Large, as tall as the Capture button; wide enough for "· 99" so it
+        # doesn't change size as samples are added (same way as Capture).
+        qc_btn = self._quick_compare_btn
+        qc_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        qc_btn.setText("Quick Compare (T) · 99")
+        qc_btn.ensurePolished()
+        widest = qc_btn.sizeHint().width()
+        qc_btn.setText("Quick Compare (T)")
+        qc_btn.setMinimumSize(max(260, widest), 86)
+        # Only in T measurement mode (see _qc_sync_visibility).
+        self._quick_compare_btn.setVisible(getattr(self, "_active_geometry", None) == "T")
         # (bottom of the row: its drop-down panel then opens over the plot
         # only, leaving the capture buttons uncovered)
         top.addWidget(self._quick_compare_btn, 0, Qt.AlignmentFlag.AlignBottom)
@@ -9286,13 +9324,25 @@ class SpectrometerAppWithNdNk(SpectrometerApp):
         button_right = button_left + button.width()
         top = button.mapTo(self, _QPoint(0, button.height())).y() + 2
         margin = 12
-        width = max(600, min(1120, self.width() - 2 * margin))
+        width = max(600, min(max(1120, panel.preferred_width()), self.width() - 2 * margin))
         plot_bottom = self._plot.mapTo(self, _QPoint(0, self._plot.height())).y()
         height = max(380, min(640, plot_bottom - top - 4))
         left = max(margin, button_right - width)
         panel.setGeometry(left, top, width, height)
         panel.set_caret(button_left + button.width() // 2 - left)
         panel.raise_()
+
+    def _qc_sync_visibility(self) -> None:
+        """The Quick Compare button shows only while T is the measurement
+        mode; leaving T also closes its panel. (Samples are still kept.)"""
+        button = getattr(self, "_quick_compare_btn", None)
+        if button is None:
+            return
+        in_t = getattr(self, "_active_geometry", None) == "T"
+        if button.isHidden() == in_t:
+            button.setVisible(in_t)
+        if not in_t and self._quick_compare_panel is not None and self._quick_compare_panel.isVisible():
+            self._quick_compare_panel.hide()
 
     def _qc_mark_button(self, is_open: bool) -> None:
         button = getattr(self, "_quick_compare_btn", None)
@@ -9315,6 +9365,7 @@ class SpectrometerAppWithNdNk(SpectrometerApp):
         if self._nd_nk_window is not None:
             self._nd_nk_window.sync_measurements()
         self._qc_track()  # Quick Compare (T): keep every T sample measured
+        self._qc_sync_visibility()
 
 
 # ===========================================================================
