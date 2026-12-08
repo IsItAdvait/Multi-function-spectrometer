@@ -9842,6 +9842,149 @@ for _dialog_name in ("getOpenFileName", "getOpenFileNames", "getSaveFileName"):
 # ===========================================================================
 
 
+# ===========================================================================
+# ADDED FEATURE: Thorlabs CCT spectrometer
+# ===========================================================================
+# Lets the app use a Thorlabs CCT spectrometer (e.g. CCT10) exactly like the
+# Ocean Optics FLAME: raw counts, the app's own scan averaging, shutter left
+# open. The device code is in cct_spectrometer.py; hardware.py is untouched.
+#   * At start-up (before the worker opens anything) the app looks for both
+#     kinds. Only when both are connected does it ask which one to use.
+#   * hardware._open_spectrometer (called by SpectrometerWorker.initialize)
+#     is pointed at the chosen CCT; otherwise it runs as before (FLAME, or
+#     MockSpectrometer when nothing is connected).
+#   * The status bar names the CCT instead of "Ocean Optics FLAME".
+# Without Thorlabs' SDK (pythonnet + pyCCT) nothing changes.
+# To remove this feature, delete this block (and cct_spectrometer.py).
+import hardware as _hardware_module  # noqa: E402
+
+try:
+    import cct_spectrometer as _cct  # noqa: E402
+except ImportError:  # file not present: no CCT support
+    _cct = None
+
+_ORIGINAL_OPEN_SPECTROMETER = _hardware_module._open_spectrometer
+# chosen CCT: session (Thorlabs device manager) and device id; name of the
+# CCT actually opened; a problem opening it (shown once the app is ready)
+_cct_state: dict[str, object] = {"session": None, "device_id": None, "active": None, "open_error": None}
+
+
+def _find_ocean_spectrometers() -> list[str]:
+    """Ocean Optics spectrometers seabreeze can see (not opened here)."""
+    try:
+        from seabreeze.spectrometers import list_devices
+
+        devices = list(list_devices())
+    except Exception:  # seabreeze missing, no backend, ...
+        return []
+    return ["Ocean Optics FLAME" for _device in devices]
+
+
+def _ask_which_spectrometer(labels: list[str], style_sheet: str = "") -> int:
+    """Index of the spectrometer the user picks (the first if the box is closed)."""
+    box = QMessageBox(QMessageBox.Icon.Question, "Choose Spectrometer",
+                      "More than one spectrometer is connected.\n"
+                      "Which one do you want to use?\n\n"
+                      "To switch later, restart the app.")
+    if style_sheet:  # the main window isn't shown yet: borrow its look
+        box.setStyleSheet(style_sheet)
+    buttons = [box.addButton(label, QMessageBox.ButtonRole.AcceptRole) for label in labels]
+    box.setDefaultButton(buttons[0])
+    box.setEscapeButton(buttons[0])
+    box.exec()
+    clicked = box.clickedButton()
+    return buttons.index(clicked) if clicked in buttons else 0
+
+
+def _choose_spectrometer(style_sheet: str = "") -> None:
+    """Before the worker starts: find the spectrometers; ask only if both a
+    FLAME and a CCT (or several CCTs) are connected."""
+    _cct_state.update(session=None, device_id=None, active=None, open_error=None)
+    if _cct is None:
+        return
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        session, cct_ids = _cct.find_cct_spectrometers()
+        ocean = _find_ocean_spectrometers()[:1] if cct_ids else []  # the app opens the first one
+    finally:
+        QApplication.restoreOverrideCursor()
+    if not cct_ids:
+        return  # no CCT: exactly as before
+    options = [("ocean", label) for label in ocean] + [("cct", device_id) for device_id in cct_ids]
+    if len(options) == 1:
+        index = 0
+    else:
+        index = _ask_which_spectrometer(
+            [label if kind == "ocean" else f"Thorlabs {label}" for kind, label in options], style_sheet
+        )
+    kind, value = options[index]
+    if kind == "cct":
+        _cct_state.update(session=session, device_id=value)
+    elif session is not None:
+        session.close()  # FLAME chosen: release the CCT (e.g. for ThorSpectra)
+
+
+def _open_spectrometer_with_cct():
+    """Replaces hardware._open_spectrometer (runs on the worker thread)."""
+    device_id = _cct_state.get("device_id")
+    _cct_state["active"] = None
+    if device_id and _cct is not None:
+        session = _cct_state.get("session")
+        try:
+            if session is None or session.closed:  # opened again later: find it again
+                session, ids = _cct.find_cct_spectrometers()
+                if device_id not in ids:
+                    if session is not None:
+                        session.close()
+                    raise RuntimeError("it is no longer connected")
+                _cct_state["session"] = session
+            device = _cct.CctSpectrometer(session, str(device_id))
+        except Exception as exc:
+            logger.warning("Could not open Thorlabs %s (%s); using the usual device instead", device_id, exc)
+            _cct_state["open_error"] = f"Could not open Thorlabs {device_id}:\n{exc}"
+            if session is not None:
+                session.close()
+            _cct_state["session"] = None
+        else:
+            _cct_state["active"] = device.name
+            logger.info("Connected to %s (%d pixels)", device.name, device.wavelengths().size)
+            return device, True
+    return _ORIGINAL_OPEN_SPECTROMETER()
+
+
+_hardware_module._open_spectrometer = _open_spectrometer_with_cct
+
+_ORIGINAL_START_WORKER = SpectrometerAppWithNdNk._start_worker
+_ORIGINAL_ON_STATUS_MESSAGE = SpectrometerAppWithNdNk._on_status_message
+
+
+def _start_worker_after_choosing(self) -> None:
+    _choose_spectrometer(self.styleSheet())
+    _ORIGINAL_START_WORKER(self)
+
+
+def _on_status_message_naming_cct(self, message: str) -> None:
+    _ORIGINAL_ON_STATUS_MESSAGE(self, message)
+    if not message.startswith("Spectrometer ready"):
+        return
+    name = _cct_state.get("active")
+    if name:
+        self._device_name = str(name)  # instead of "Ocean Optics FLAME"
+        self._refresh_status()
+    problem = _cct_state.get("open_error")
+    if problem:
+        _cct_state["open_error"] = None
+        QMessageBox.warning(self, "Thorlabs Spectrometer", f"{problem}\n\nUsing {self._device_name} instead.")
+
+
+SpectrometerAppWithNdNk._start_worker = _start_worker_after_choosing
+SpectrometerAppWithNdNk._on_status_message = _on_status_message_naming_cct
+
+# ===========================================================================
+# END OF ADDED FEATURE: Thorlabs CCT spectrometer
+# ===========================================================================
+
+
 def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
